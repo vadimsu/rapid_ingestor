@@ -349,7 +349,7 @@ public:
 	// Block sent for it, in order - this generalizes what used to be a
 	// hardcoded (event UInt64, payload String) shape to whatever columns the
 	// caller built with makeStringColumn()/makeUInt64Column().
-	seastar::future<> insertRows(seastar::sstring& table, ColumnBatch&& batch) {
+	seastar::future<> insertRows(seastar::sstring table, ColumnBatch batch) {
 		if (batch.empty()) {
 			co_return;
 		}

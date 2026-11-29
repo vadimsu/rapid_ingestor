@@ -446,7 +446,9 @@ public:
     }
 
     uint64_t getElementCount() { return _eventsCount; }
-    uint64_t getUnparsedBufferSize() { return _packet_chain.len(); }
+    uint64_t getUnparsedBufferSize() {
+        return _packet_chain ? _packet_chain.len() : 0;
+    }
 
     // Invoked synchronously (before any co_await) once per fully-parsed
     // record. Callees must copy out whatever they need before returning -

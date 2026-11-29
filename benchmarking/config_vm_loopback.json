@@ -9,6 +9,22 @@
 			"tcp":{ "address": "127.0.0.1:24224"}
 		}
 	},
+	"transforms": {
+                "status_router": {
+                        "type": "route",
+                        "inputs": ["fluent_forward_in"],
+                        "routes": {
+                                "errors": {
+                                        "field": "status",
+                                        "equals": "error"
+                                },
+                                "ok": {
+                                        "field": "status",
+                                        "equals": "ok"
+                                }
+                        }
+                }
+        },
 	"sinks":{
 		"clickhouse_otel":{
 			"type":"clickhouse",
@@ -28,10 +44,28 @@
 			"backpressure_pause_bytes":209715200,
 			"backpressure_resume_bytes":104857600
 		},
-		"clickhouse_fluent":{
+		"clickhouse_fluent_ok":{
 			"type":"clickhouse",
-			"inputs":["fluent_forward_in"],
-			"database_table":"events",
+			"inputs":["status_router.ok"],
+			"database_table":"events_ok",
+			"mode":"raw_text",
+			"host":"127.0.0.1",
+			"port":9000,
+			"dbname":"events",
+			"username":"default",
+			"password":"default",
+			"max_rows_per_insert":10000,
+			"max_batch_rows":1000000,
+			"max_batch_bytes":10485760,
+			"backpressure_pause_rows":1000000,
+			"backpressure_resume_rows":400000,
+			"backpressure_pause_bytes":209715200,
+			"backpressure_resume_bytes":104857600
+		},
+		"clickhouse_fluent_errors":{
+			"type":"clickhouse",
+			"inputs":["status_router.errors"],
+			"database_table":"events_errors",
 			"mode":"raw_text",
 			"host":"127.0.0.1",
 			"port":9000,

@@ -403,11 +403,19 @@ seastar::future<> ClickHouseSink::flush() {
 	auto table = _table;
 	_flushInProgress = true;
 	_capacityAvailable.broadcast();
-	co_await _conn->insertRows(_table, std::move(batch)).then([this, rows=batch.rows] {
+	auto rows = batch.rows;
+	co_await _conn->insertRows(_table, std::move(batch)).then([this, rows] {
 		_rowsInserted += rows;
 	}).handle_exception([table] (std::exception_ptr ep) {
-		//fmt::print("ClickHouse sink: insert into {} failed: {}\n", table, ep);
-//		std::cout<<"ClickHouse sink: insert into "<<table<<" failed: "<<ep<<std::endl;
+		try {
+			std::rethrow_exception(ep);
+		} catch (const std::exception& error) {
+			fmt::print(stderr, "ClickHouse sink: insert into '{}' failed: {}\n",
+				table, error.what());
+		} catch (...) {
+			fmt::print(stderr,
+				"ClickHouse sink: insert into '{}' failed with unknown error\n", table);
+		}
 		return seastar::make_ready_future<>();
 	});
 	_pendingBytes = 0;//after as it serves backpressure
