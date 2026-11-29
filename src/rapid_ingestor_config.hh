@@ -67,14 +67,7 @@ namespace RapidIngestor{
 								auto source_id = input.substr(0, separator);
 								auto source_it = _by_id.find(source_id);
 								if (source_it != _by_id.end() &&
-									(_components[source_it->second].type == "opentelemetry" ||
-									 _components[source_it->second].type == "otel")) {
-									auto port = input.substr(separator + 1);
-									if (port != "traces" && port != "metrics" && port != "logs") {
-										throw std::invalid_argument(fmt::format(
-											"source '{}' has unsupported output port '{}'",
-											source_id, port));
-									}
+									_components[source_it->second].type != "clickhouse") {
 									continue;
 								}
 							}

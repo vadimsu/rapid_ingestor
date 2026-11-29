@@ -79,8 +79,11 @@ namespace RapidIngestor{
 
 	class PipelinePortRegistry {
 		public:
+			void registerPort(seastar::sstring component_type,
+				seastar::sstring name, seastar::sstring tag);
 			void registerPort(seastar::sstring name, seastar::sstring tag);
-			std::optional<seastar::sstring> tagFor(std::string_view name) const;
+			std::optional<seastar::sstring> tagFor(
+				std::string_view component_type, std::string_view name) const;
 
 		private:
 			std::unordered_map<seastar::sstring, seastar::sstring> _tags;

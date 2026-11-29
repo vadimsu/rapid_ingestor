@@ -43,9 +43,11 @@ source output ports for OTLP are `traces`, `metrics`, and `logs`.
 }
 ```
 
-Configuration loading validates component IDs, references, OTLP output ports,
-cycles, and deterministic topological ordering. Runtime routing follows the
-compiled graph and supports sink fan-out. The synchronous `filter` transform is supported for exact equality predicates
+Configuration loading validates component IDs, references, cycles, and
+deterministic topological ordering. Source-port references are resolved by the
+startup component/port registries, so unknown ports fail explicitly when the
+runtime plan is compiled. Runtime routing follows the compiled graph and
+supports sink fan-out. The synchronous `filter` transform is supported for exact equality predicates
 over strings, signed integers, and booleans; other transform types are still
 rejected explicitly until their execution semantics are implemented:
 
@@ -64,8 +66,10 @@ numeric edges, while ClickHouse nodes call the existing synchronous sink API
 directly. No virtual call, future, per-record heap allocation, or cross-core
 handoff is introduced by this component layer.
 
-Component process functions and named output ports are supplied by registries
-at startup. Tagged edges are compiled into `tag -> edge-index` buckets, while
+Component process functions and typed named output ports are supplied by
+registries at startup. A port registration maps a source component type and
+port name to its runtime tag. Tagged edges are compiled into `tag ->
+edge-index` buckets, while
 untagged edges use a separate direct bucket. Consequently, a record does not
 scan all outgoing edges to find matching ports; adding a new component or
 declared port does not require changing the execution-plan base class.

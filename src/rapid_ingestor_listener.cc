@@ -57,16 +57,26 @@ PipelineComponentRegistry::Instance PipelineComponentRegistry::create(
 }
 
 void PipelinePortRegistry::registerPort(
-	seastar::sstring name, seastar::sstring tag) {
-	if (name.empty() || tag.empty() || !_tags.emplace(
-			std::move(name), std::move(tag)).second) {
+	seastar::sstring component_type, seastar::sstring name,
+	seastar::sstring tag) {
+	if (name.empty() || tag.empty() ||
+		!_tags.emplace(
+			fmt::format("{}\x1f{}", component_type, name), std::move(tag)).second) {
 		throw std::invalid_argument("duplicate or invalid pipeline port registration");
 	}
 }
 
+void PipelinePortRegistry::registerPort(
+	seastar::sstring name, seastar::sstring tag) {
+	registerPort({}, std::move(name), std::move(tag));
+}
+
 std::optional<seastar::sstring> PipelinePortRegistry::tagFor(
-	std::string_view name) const {
-	auto it = _tags.find(seastar::sstring(name));
+	std::string_view component_type, std::string_view name) const {
+	auto it = _tags.find(fmt::format("{}\x1f{}", component_type, name));
+	if (it == _tags.end()) {
+		it = _tags.find(fmt::format("\x1f{}", name));
+	}
 	if (it == _tags.end()) {
 		return std::nullopt;
 	}
@@ -260,7 +270,7 @@ PipelineRouter::PipelineRouter(std::vector<Sink> sinks, PipelineGraph graph,
 					input.size() - separator - 1)
 				: seastar::sstring{};
 			if (!port.empty()) {
-				auto tag = ports.tagFor(port);
+				auto tag = ports.tagFor(_components[upstream_it->second].type, port);
 				if (!tag) {
 					throw std::invalid_argument(fmt::format(
 						"pipeline port '{}' has no runtime tag mapping", port));
@@ -295,9 +305,12 @@ const PipelineComponentRegistry& PipelineRouter::defaultComponents() {
 const PipelinePortRegistry& PipelineRouter::defaultPorts() {
 	static const auto registry = [] {
 		PipelinePortRegistry value;
-		value.registerPort("traces", "otel.trace");
-		value.registerPort("metrics", "otel.metrics");
-		value.registerPort("logs", "otel.log");
+		value.registerPort("opentelemetry", "traces", "otel.trace");
+		value.registerPort("opentelemetry", "metrics", "otel.metrics");
+		value.registerPort("opentelemetry", "logs", "otel.log");
+		value.registerPort("otel", "traces", "otel.trace");
+		value.registerPort("otel", "metrics", "otel.metrics");
+		value.registerPort("otel", "logs", "otel.log");
 		return value;
 	}();
 	return registry;

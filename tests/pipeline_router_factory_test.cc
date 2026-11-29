@@ -98,11 +98,12 @@ int main() {
 	PipelineComponentRegistry components;
 	components.registerType("forward", &source_process);
 	components.registerType("opentelemetry", &source_process);
+	components.registerType("custom_source", &source_process);
 	components.registerFactory("filter", &filter_factory);
 	components.registerFactory("memory_sink", &memory_factory);
 
 	PipelinePortRegistry ports;
-	ports.registerPort("traces", "otel.trace");
+	ports.registerPort("opentelemetry", "traces", "otel.trace");
 
 	PipelineGraph graph;
 	graph.add({"source", "opentelemetry", {}});
@@ -161,6 +162,22 @@ int main() {
 	boolean_router.add("otel.trace", boolean_frame(true));
 	if (boolean_router.rowsInserted() != 1) {
 		std::cerr << "boolean filter did not match through router\n";
+		return 1;
+	}
+
+	PipelinePortRegistry custom_ports;
+	custom_ports.registerPort("custom_source", "events", "custom.events");
+	PipelineGraph custom_graph;
+	custom_graph.add({"source", "custom_source", {}});
+	custom_graph.add({"custom_sink", "memory_sink", {"source.events"}});
+	custom_graph.validate();
+	Sink custom_sink;
+	custom_sink.id = "custom_sink";
+	PipelineRouter custom_router({custom_sink}, std::move(custom_graph), "source",
+		components, custom_ports);
+	custom_router.add("custom.events", frame("custom"));
+	if (custom_router.rowsInserted() != 1) {
+		std::cerr << "custom registered port did not route\n";
 		return 1;
 	}
 

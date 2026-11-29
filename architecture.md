@@ -67,10 +67,11 @@ Configuration:
 
 - JSON config file (see benchmarking/config.json) supports both the legacy
   arrays and a named Vector-style DAG. Named `sources`, `transforms`, and
-  `sinks` use `inputs` references; OTLP sources expose `traces`, `metrics`,
-  and `logs` ports. The compiler validates references, duplicate IDs, cycles,
-  and computes a deterministic topological order. Transforms are currently
-  compiled only; execution will be added with the pipeline runtime.
+  sinks use `inputs` references; source ports are resolved by the registered
+  source component type. The compiler validates references, duplicate IDs,
+  cycles, and computes a deterministic topological order. Unknown ports fail
+  during runtime-plan compilation. Transforms are currently compiled only;
+  execution will be added with the pipeline runtime.
 - Example sink configs under `benchmarking/`, one per mode:
 	- `config.json` / `config_vm_loopback.json` / `config_unixdomain.json` - default single-column `raw_text` mode (unchanged `payload` column)
 	- `config_single_column_text.json` - single-column mode with a renamed `target_column` and explicit flat-text `encoding`
@@ -86,14 +87,15 @@ Configuration:
 
 - Runtime components use a dynamically constructed compiled execution plan.
   Each node stores a process function, component state, and prebuilt numeric
-  edges. Source output-port checks are performed during dispatch without
-  virtual calls, futures, or per-record component allocation. ClickHouse
-  nodes invoke the existing per-shard sink directly.
-- Process functions and named ports are registered by type/name during
-  startup. Tagged edges are indexed by their runtime tag, so dispatch visits
-  only the matching edge bucket plus untagged edges instead of scanning every
-  outgoing edge. The base execution plan is independent of concrete sink and
-  source types.
+  edges. Source output-port checks are resolved during plan construction
+  without virtual calls, futures, or per-record component allocation.
+  ClickHouse nodes invoke the existing per-shard sink directly.
+- Process functions and named ports are registered by component type/name
+  during startup. A port registration maps a source type and configured port
+  name to its runtime tag. Tagged edges are indexed by their runtime tag, so
+  dispatch visits only the matching edge bucket plus untagged edges instead of
+  scanning every outgoing edge. The base execution plan is independent of
+  concrete sink and source types.
 - Factories return opaque runtime instances containing the process callback,
   state ownership, lifecycle, backpressure, and statistics callbacks. The
   router therefore does not construct concrete sink objects directly.
