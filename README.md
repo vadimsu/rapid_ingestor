@@ -24,7 +24,10 @@ source output ports for OTLP are `traces`, `metrics`, and `logs`.
   "sources": {
     "otel_in": {
       "type": "opentelemetry",
-      "grpc": { "address": "127.0.0.1:4317" }
+      "grpc": { "address": "127.0.0.1:4317" },
+      "ports": {
+        "traces": "otel.trace"
+      }
     }
   },
   "transforms": {
@@ -67,9 +70,10 @@ directly. No virtual call, future, per-record heap allocation, or cross-core
 handoff is introduced by this component layer.
 
 Component process functions and typed named output ports are supplied by
-registries at startup. A port registration maps a source component type and
-port name to its runtime tag. Tagged edges are compiled into `tag ->
-edge-index` buckets, while
+registries at startup. A source may also declare its port mappings in the
+configuration; these are merged into the per-pipeline registry. A port
+registration maps a source component type and port name to its runtime tag.
+Tagged edges are compiled into `tag -> edge-index` buckets, while
 untagged edges use a separate direct bucket. Consequently, a record does not
 scan all outgoing edges to find matching ports; adding a new component or
 declared port does not require changing the execution-plan base class.

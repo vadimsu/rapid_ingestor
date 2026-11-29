@@ -28,6 +28,7 @@ namespace RapidIngestor{
 		int64_t filter_integer = 0;
 		bool filter_boolean = false;
 		PipelineFilterValueKind filter_kind = PipelineFilterValueKind::String;
+		std::vector<std::pair<seastar::sstring, seastar::sstring>> output_ports;
 	};
 
 	class PipelineGraph {
@@ -313,6 +314,7 @@ namespace RapidIngestor{
 		        		if (it == object.end()) {
 		        			return inputs;
 		        		}
+
 		        		if (!it->is_array()) {
 		        			throw std::invalid_argument("component 'inputs' must be an array");
 		        		}
@@ -323,6 +325,27 @@ namespace RapidIngestor{
 		        			inputs.emplace_back(input.get<std::string>());
 		        		}
 		        		return inputs;
+		        	}
+
+		        	static std::vector<std::pair<seastar::sstring, seastar::sstring>>
+		        		output_ports_value(const nlohmann::json& object) {
+		        		std::vector<std::pair<seastar::sstring, seastar::sstring>> ports;
+		        		auto it = object.find("ports");
+		        		if (it == object.end()) {
+		        			return ports;
+		        		}
+		        		if (!it->is_object()) {
+		        			throw std::invalid_argument("source 'ports' must be an object");
+		        		}
+		        		for (const auto& [name, tag] : it->items()) {
+		        			if (!tag.is_string() || name.empty() ||
+		        				tag.get<std::string>().empty()) {
+		        				throw std::invalid_argument(
+		        					"source port names and tags must be non-empty strings");
+		        			}
+		        			ports.emplace_back(name, tag.get<std::string>());
+		        		}
+		        		return ports;
 		        	}
 
 		        	void process_pipeline_sources(const nlohmann::json& sources) {
@@ -354,7 +377,9 @@ namespace RapidIngestor{
 		        			// Store the canonical runtime protocol in the graph. The
 		        			// user-facing aliases (fluent_forward, fluent, tcp, etc.)
 		        			// are normalized above.
-		        			_pipeline.add({id, protocol, {}});
+		        			PipelineComponent component{id, protocol, {}};
+		        			component.output_ports = output_ports_value(value);
+		        			_pipeline.add(std::move(component));
 		        		}
 		        	}
 

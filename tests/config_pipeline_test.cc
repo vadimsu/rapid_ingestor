@@ -24,7 +24,11 @@ std::string write_config(const std::string& suffix, const std::string& equals) {
 		"sources": {
 			"source": {
 				"type": "opentelemetry",
-				"grpc": {"address": "127.0.0.1:4317"}
+				"grpc": {"address": "127.0.0.1:4317"},
+				"ports": {
+					"traces": "otel.trace",
+					"custom": "custom.events"
+				}
 			}
 		},
 		"transforms": {
@@ -63,6 +67,7 @@ seastar::future<> read_config(const std::string& path, bool expect_failure,
 			}
 			const auto& components = config->getPipeline().components();
 			if (components.size() != 3 ||
+				components[0].output_ports.size() != 2 ||
 				components[1].filter_kind != expected_kind) {
 				return seastar::make_exception_future<>(
 					std::runtime_error("typed filter was not preserved"));

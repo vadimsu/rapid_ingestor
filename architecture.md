@@ -68,10 +68,12 @@ Configuration:
 - JSON config file (see benchmarking/config.json) supports both the legacy
   arrays and a named Vector-style DAG. Named `sources`, `transforms`, and
   sinks use `inputs` references; source ports are resolved by the registered
-  source component type. The compiler validates references, duplicate IDs,
-  cycles, and computes a deterministic topological order. Unknown ports fail
-  during runtime-plan compilation. Transforms are currently compiled only;
-  execution will be added with the pipeline runtime.
+  source component type. Named sources may declare additional mappings with a
+  `ports` object whose values are runtime tags. The compiler validates
+  references, duplicate IDs, cycles, and computes a deterministic topological
+  order. Unknown or conflicting ports fail during runtime-plan compilation.
+  Transforms are currently compiled only; execution will be added with the
+  pipeline runtime.
 - Example sink configs under `benchmarking/`, one per mode:
 	- `config.json` / `config_vm_loopback.json` / `config_unixdomain.json` - default single-column `raw_text` mode (unchanged `payload` column)
 	- `config_single_column_text.json` - single-column mode with a renamed `target_column` and explicit flat-text `encoding`

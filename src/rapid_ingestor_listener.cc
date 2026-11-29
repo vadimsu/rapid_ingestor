@@ -158,6 +158,22 @@ PipelineRouter::PipelineRouter(std::vector<Sink> sinks, PipelineGraph graph,
 	seastar::sstring source_id, const PipelineComponentRegistry& components,
 	const PipelinePortRegistry& ports)
 	: _components(graph.components()), _source_id(std::move(source_id)) {
+	PipelinePortRegistry effective_ports = ports;
+	for (const auto& component : _components) {
+		for (const auto& [name, tag] : component.output_ports) {
+			auto existing = effective_ports.tagFor(component.type, name);
+			if (existing) {
+				if (*existing != tag) {
+					throw std::invalid_argument(fmt::format(
+						"source '{}' port '{}' conflicts with its registered runtime tag",
+						component.id, name));
+				}
+				continue;
+			}
+			effective_ports.registerPort(component.type, name, tag);
+		}
+	}
+
 	for (size_t i = 0; i < _components.size(); ++i) {
 		_component_by_id.emplace(_components[i].id, i);
 		if (!components.hasType(_components[i].type)) {
@@ -270,7 +286,8 @@ PipelineRouter::PipelineRouter(std::vector<Sink> sinks, PipelineGraph graph,
 					input.size() - separator - 1)
 				: seastar::sstring{};
 			if (!port.empty()) {
-				auto tag = ports.tagFor(_components[upstream_it->second].type, port);
+				auto tag = effective_ports.tagFor(
+					_components[upstream_it->second].type, port);
 				if (!tag) {
 					throw std::invalid_argument(fmt::format(
 						"pipeline port '{}' has no runtime tag mapping", port));
