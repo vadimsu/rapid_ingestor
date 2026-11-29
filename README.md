@@ -62,6 +62,21 @@ rejected explicitly until their execution semantics are implemented:
 }
 ```
 
+The synchronous `route` transform supports named equality branches. A
+matching record is emitted on `route.<branch>`; multiple matching branches
+receive the record:
+
+```json
+{
+  "type": "route",
+  "inputs": ["otel_in.traces"],
+  "routes": {
+    "errors": { "field": "severity", "equals": "error" },
+    "normal": { "field": "severity", "equals": "info" }
+  }
+}
+```
+
 Runtime routing is built from a dynamically constructed but compiled
 execution plan. Each node stores a preselected process function and opaque
 component state; source and pass-through nodes dispatch through prebuilt

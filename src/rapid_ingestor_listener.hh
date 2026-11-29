@@ -48,6 +48,31 @@ namespace RapidIngestor{
 		}
 	};
 
+	struct PipelineRoute {
+		std::vector<PipelineRouteRule> rules;
+
+		bool matches(const PipelineRouteRule& rule,
+			const StackLogFrame& frame) const {
+			auto value = frame.find(rule.field);
+			if (!value) {
+				return false;
+			}
+			switch (rule.kind) {
+				case PipelineFilterValueKind::String:
+					return value->type == MsgPackType::String &&
+						value->val == rule.equals;
+				case PipelineFilterValueKind::Integer:
+					return value->type == MsgPackType::Integer &&
+						value->as_int() == rule.integer;
+				case PipelineFilterValueKind::Boolean:
+					return value->type == MsgPackType::Boolean &&
+						!value->val.empty() &&
+						(value->val[0] != 0) == rule.boolean;
+			}
+			return false;
+		}
+	};
+
 	class PipelineComponentRegistry {
 		public:
 			struct Instance {

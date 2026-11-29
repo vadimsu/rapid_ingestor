@@ -57,6 +57,27 @@ RapidIngestor::PipelineComponentRegistry::Instance filter_factory(
 		nullptr};
 }
 
+void route_process(RapidIngestor::PipelineExecutionPlan& plan, size_t node,
+	void* raw, std::string_view, const RapidIngestor::StackLogFrame& value) {
+	auto* route = static_cast<const RapidIngestor::PipelineRoute*>(raw);
+	for (const auto& rule : route->rules) {
+		if (route->matches(rule, value)) {
+			plan.emit(node, rule.tag, value);
+		}
+	}
+}
+
+RapidIngestor::PipelineComponentRegistry::Instance route_factory(
+	const RapidIngestor::PipelineComponent& component,
+	const RapidIngestor::Sink*) {
+	auto* state = new RapidIngestor::PipelineRoute{component.route_rules};
+	std::shared_ptr<void> owner(state, [](void* raw) {
+		delete static_cast<RapidIngestor::PipelineRoute*>(raw);
+	});
+	return {&route_process, state, std::move(owner), nullptr, nullptr, nullptr,
+		nullptr};
+}
+
 RapidIngestor::StackLogFrame frame(std::string_view status) {
 	RapidIngestor::StackLogFrame value;
 	value.count = 1;
@@ -100,6 +121,7 @@ int main() {
 	components.registerType("opentelemetry", &source_process);
 	components.registerType("custom_source", &source_process);
 	components.registerFactory("filter", &filter_factory);
+	components.registerFactory("route", &route_factory);
 	components.registerFactory("memory_sink", &memory_factory);
 
 	PipelinePortRegistry ports;
@@ -178,6 +200,33 @@ int main() {
 	custom_router.add("custom.events", frame("custom"));
 	if (custom_router.rowsInserted() != 1) {
 		std::cerr << "custom registered port did not route\n";
+		return 1;
+	}
+
+	PipelineGraph route_graph;
+	route_graph.add({"source", "opentelemetry", {}});
+	PipelineComponent route{"branch", "route", {"source.traces"}};
+	route.route_rules = {
+		{"errors", "route.errors", "status", "error", 0, false,
+			PipelineFilterValueKind::String},
+		{"ok", "route.ok", "status", "ok", 0, false,
+			PipelineFilterValueKind::String}};
+	route.output_ports = {
+		{"errors", "route.errors"}, {"ok", "route.ok"}};
+	route_graph.add(std::move(route));
+	route_graph.add({"error_sink", "memory_sink", {"branch.errors"}});
+	route_graph.add({"ok_sink", "memory_sink", {"branch.ok"}});
+	route_graph.validate();
+	Sink error_sink;
+	error_sink.id = "error_sink";
+	Sink ok_sink;
+	ok_sink.id = "ok_sink";
+	PipelineRouter route_router({error_sink, ok_sink}, std::move(route_graph),
+		"source", components, ports);
+	route_router.add("otel.trace", frame("error"));
+	route_router.add("otel.trace", frame("ok"));
+	if (route_router.rowsInserted() != 2) {
+		std::cerr << "route transform did not select named branches\n";
 		return 1;
 	}
 

@@ -72,8 +72,8 @@ Configuration:
   `ports` object whose values are runtime tags. The compiler validates
   references, duplicate IDs, cycles, and computes a deterministic topological
   order. Unknown or conflicting ports fail during runtime-plan compilation.
-  Transforms are currently compiled only; execution will be added with the
-  pipeline runtime.
+  Synchronous `filter` and named equality-branch `route` transforms execute
+  through the compiled runtime plan.
 - Example sink configs under `benchmarking/`, one per mode:
 	- `config.json` / `config_vm_loopback.json` / `config_unixdomain.json` - default single-column `raw_text` mode (unchanged `payload` column)
 	- `config_single_column_text.json` - single-column mode with a renamed `target_column` and explicit flat-text `encoding`

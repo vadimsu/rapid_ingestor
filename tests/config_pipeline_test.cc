@@ -4,6 +4,7 @@
 #include <string>
 #include <unistd.h>
 
+#include "nlohmann/json.hpp"
 #include "seastar/core/file.hh"
 #include "seastar/core/seastar.hh"
 #include "src/rapid_ingestor_config.hh"
@@ -52,6 +53,30 @@ std::string write_config(const std::string& suffix, const std::string& equals) {
 	return path;
 }
 
+std::string write_route_config() {
+	std::string path = "/tmp/rapid_ingestor_config_pipeline_" +
+		std::to_string(static_cast<long long>(::getpid())) + "_route.json";
+	nlohmann::json config;
+	config["sources"]["source"] = {
+		{"type", "opentelemetry"},
+		{"grpc", {{"address", "127.0.0.1:4317"}}}};
+	config["transforms"]["branch"]["type"] = "route";
+	config["transforms"]["branch"]["inputs"] = {"source.traces"};
+	config["transforms"]["branch"]["routes"]["errors"]["field"] = "status";
+	config["transforms"]["branch"]["routes"]["errors"]["equals"] = "error";
+	config["transforms"]["branch"]["routes"]["ok"]["field"] = "status";
+	config["transforms"]["branch"]["routes"]["ok"]["equals"] = "ok";
+	config["sinks"]["sink"]["type"] = "clickhouse";
+	config["sinks"]["sink"]["inputs"] = {"branch.errors"};
+	config["sinks"]["sink"]["table"] = "events";
+	std::ofstream output(path);
+	if (!output) {
+		throw std::runtime_error("failed to create route configuration");
+	}
+	output << config.dump();
+	return path;
+}
+
 seastar::future<> read_config(const std::string& path, bool expect_failure,
 	PipelineFilterValueKind expected_kind) {
 	auto config = seastar::make_lw_shared<Config>(path);
@@ -76,6 +101,26 @@ seastar::future<> read_config(const std::string& path, bool expect_failure,
 		});
 }
 
+seastar::future<> read_route_config(const std::string& path) {
+		auto config = seastar::make_lw_shared<Config>(path);
+		return config->read().then_wrapped(
+			[config, path](auto result) {
+				std::remove(path.c_str());
+				if (result.failed()) {
+					return seastar::make_exception_future<>(
+						std::runtime_error("route configuration failed to parse"));
+				}
+				const auto& components = config->getPipeline().components();
+				if (components.size() != 3 ||
+					components[1].route_rules.size() != 2 ||
+					components[1].output_ports.size() != 2) {
+					return seastar::make_exception_future<>(
+						std::runtime_error("route configuration was not preserved"));
+				}
+				return seastar::make_ready_future<>();
+			});
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -86,6 +131,7 @@ int main(int argc, char** argv) {
 		auto boolean_path = write_config("boolean", "true");
 		auto missing_path = write_config("missing", "null");
 		auto unsupported_path = write_config("unsupported", "[]");
+		auto route_path = write_route_config();
 
 		return read_config(string_path, false, PipelineFilterValueKind::String)
 			.then([integer_path] {
@@ -100,6 +146,8 @@ int main(int argc, char** argv) {
 			}).then([unsupported_path] {
 				return read_config(unsupported_path, true,
 					PipelineFilterValueKind::String);
+			}).then([route_path] {
+				return read_route_config(route_path);
 			}).then_wrapped([](auto result) {
 				result.get();
 				std::cout << "configuration pipeline tests passed\n";

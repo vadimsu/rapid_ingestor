@@ -19,6 +19,16 @@ namespace fs = std::filesystem;
 namespace RapidIngestor{
 	enum class PipelineFilterValueKind : uint8_t { String, Integer, Boolean };
 
+	struct PipelineRouteRule {
+		seastar::sstring name;
+		seastar::sstring tag;
+		seastar::sstring field;
+		seastar::sstring equals;
+		int64_t integer = 0;
+		bool boolean = false;
+		PipelineFilterValueKind kind = PipelineFilterValueKind::String;
+	};
+
 	struct PipelineComponent {
 		seastar::sstring id;
 		seastar::sstring type;
@@ -29,6 +39,7 @@ namespace RapidIngestor{
 		bool filter_boolean = false;
 		PipelineFilterValueKind filter_kind = PipelineFilterValueKind::String;
 		std::vector<std::pair<seastar::sstring, seastar::sstring>> output_ports;
+		std::vector<PipelineRouteRule> route_rules;
 	};
 
 	class PipelineGraph {
@@ -334,6 +345,7 @@ namespace RapidIngestor{
 		        		if (it == object.end()) {
 		        			return ports;
 		        		}
+
 		        		if (!it->is_object()) {
 		        			throw std::invalid_argument("source 'ports' must be an object");
 		        		}
@@ -346,6 +358,48 @@ namespace RapidIngestor{
 		        			ports.emplace_back(name, tag.get<std::string>());
 		        		}
 		        		return ports;
+		        	}
+
+		        	static PipelineRouteRule route_rule_value(
+		        		const std::string& name, const nlohmann::json& value) {
+		        		if (!value.is_object()) {
+		        			throw std::invalid_argument(fmt::format(
+		        				"route '{}' must be an object", name));
+		        		}
+		        		auto condition = value.find("condition");
+		        		const auto& predicate =
+		        			condition != value.end() ? *condition : value;
+		        		if (!predicate.is_object()) {
+		        			throw std::invalid_argument(fmt::format(
+		        				"route '{}' condition must be an object", name));
+		        		}
+		        		auto field = string_value(predicate, "field");
+		        		if (field.empty()) {
+		        			throw std::invalid_argument(fmt::format(
+		        				"route '{}' requires field", name));
+		        		}
+		        		auto equals = predicate.find("equals");
+		        		if (equals == predicate.end()) {
+		        			throw std::invalid_argument(fmt::format(
+		        				"route '{}' requires equals", name));
+		        		}
+		        		PipelineRouteRule rule;
+		        		rule.name = name;
+		        		rule.field = field;
+		        		if (equals->is_string()) {
+		        			rule.equals = equals->get<std::string>();
+		        		} else if (equals->is_number_integer()) {
+		        			rule.kind = PipelineFilterValueKind::Integer;
+		        			rule.integer = equals->get<int64_t>();
+		        		} else if (equals->is_boolean()) {
+		        			rule.kind = PipelineFilterValueKind::Boolean;
+		        			rule.boolean = equals->get<bool>();
+		        		} else {
+		        			throw std::invalid_argument(fmt::format(
+		        				"route '{}' equals must be a string, integer, or boolean",
+		        				name));
+		        		}
+		        		return rule;
 		        	}
 
 		        	void process_pipeline_sources(const nlohmann::json& sources) {
@@ -455,6 +509,21 @@ namespace RapidIngestor{
 		        					"transform '{}' has unsupported type '{}'", id, type));
 		        			}
 		        			PipelineComponent component{id, type, inputs_value(value)};
+		        			if (type == "route") {
+		        				auto routes = value.find("routes");
+		        				if (routes == value.end() || !routes->is_object() ||
+		        					routes->empty()) {
+		        					throw std::invalid_argument(fmt::format(
+		        						"route '{}' requires a non-empty routes object", id));
+		        				}
+		        				for (const auto& [name, route] : routes->items()) {
+		        						auto rule = route_rule_value(name, route);
+		        						rule.tag = fmt::format("route.{}", name);
+		        						component.route_rules.push_back(std::move(rule));
+		        					component.output_ports.emplace_back(
+		        						name, fmt::format("route.{}", name));
+		        				}
+		        			}
 		        			if (type == "filter") {
 		        				auto condition = value.find("condition");
 		        				if (condition == value.end() || !condition->is_object()) {

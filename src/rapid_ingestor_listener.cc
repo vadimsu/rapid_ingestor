@@ -97,6 +97,16 @@ void filter_pipeline_record(PipelineExecutionPlan& plan, size_t node,
 	}
 }
 
+void route_pipeline_record(PipelineExecutionPlan& plan, size_t node,
+	void* raw_state, std::string_view, const StackLogFrame& frame) {
+	auto* route = static_cast<const PipelineRoute*>(raw_state);
+	for (const auto& rule : route->rules) {
+		if (route->matches(rule, frame)) {
+			plan.emit(node, rule.tag, frame);
+		}
+	}
+}
+
 void sink_pipeline_record(PipelineExecutionPlan&,
 	size_t, void* state, std::string_view tag, const StackLogFrame& frame) {
 	static_cast<ClickHouseSink*>(state)->add(tag, frame);
@@ -150,6 +160,20 @@ PipelineComponentRegistry::Instance filter_factory(
 		delete static_cast<PipelineStringFilter*>(value);
 	});
 	return {&filter_pipeline_record, state, std::move(lifetime),
+		nullptr, nullptr, nullptr, nullptr};
+}
+
+PipelineComponentRegistry::Instance route_factory(
+	const PipelineComponent& component, const Sink*) {
+	if (component.route_rules.empty()) {
+		throw std::invalid_argument(fmt::format(
+			"route '{}' has no route rules", component.id));
+	}
+	auto* state = new PipelineRoute{component.route_rules};
+	std::shared_ptr<void> lifetime(state, [](void* value) {
+		delete static_cast<PipelineRoute*>(value);
+	});
+	return {&route_pipeline_record, state, std::move(lifetime),
 		nullptr, nullptr, nullptr, nullptr};
 }
 }
@@ -308,6 +332,7 @@ const PipelineComponentRegistry& PipelineRouter::defaultComponents() {
 		PipelineComponentRegistry value;
 		value.registerFactory("clickhouse", &clickhouse_factory);
 		value.registerFactory("filter", &filter_factory);
+		value.registerFactory("route", &route_factory);
 		value.registerType("otel", &forward_pipeline_record);
 		value.registerType("opentelemetry", &forward_pipeline_record);
 		value.registerType("forward", &forward_pipeline_record);
