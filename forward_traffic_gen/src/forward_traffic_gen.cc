@@ -25,6 +25,7 @@
 #include <seastar/net/inet_address.hh>
 #include <seastar/util/log.hh>
 #include <chrono>
+#include <string>
 #include <vector>
 #include "forward_msgpack_writer.hh"
 #include "forward_template_loader.hh"
@@ -52,6 +53,26 @@ seastar::socket_address make_target_address(const seastar::sstring& host, uint16
     }
     seastar::net::inet_address addr(host);
     return seastar::make_ipv4_address({addr, port});
+}
+
+std::vector<std::string> parse_status_values(const seastar::sstring& value) {
+    std::vector<std::string> values;
+    std::string input(value);
+    size_t start = 0;
+    while (start <= input.size()) {
+        auto end = input.find(',', start);
+        auto item = input.substr(start, end == std::string::npos
+            ? std::string::npos : end - start);
+        if (item.empty()) {
+            throw std::invalid_argument("--status-values must contain non-empty values");
+        }
+        values.push_back(std::move(item));
+        if (end == std::string::npos) {
+            break;
+        }
+        start = end + 1;
+    }
+    return values;
 }
 
 class Worker {
@@ -128,6 +149,8 @@ int main(int argc, char** argv) {
         ("entries-per-batch", bpo::value<unsigned>()->default_value(10), "log entries per Forward message")
         ("fields", bpo::value<unsigned>()->default_value(5), "string fields per record (ignored if --template is set)")
         ("field-size", bpo::value<unsigned>()->default_value(16), "bytes per field value, clamped to 31 (ignored if --template is set)")
+        ("status-values", bpo::value<seastar::sstring>()->default_value({}),
+            "optional comma-separated status values, e.g. error,ok; adds a named status field")
         ("template", bpo::value<seastar::sstring>()->default_value({}),
             "JSON file describing named/typed fields to generate (overrides --fields/--field-size); "
             "see forward_traffic_gen/templates/*.json for per-ClickHouse-schema-variant examples")
@@ -161,6 +184,14 @@ int main(int argc, char** argv) {
                 std::string(template_path), field_specs.size(), tag);
         } else {
             field_specs = ForwardTrafficGen::make_generic_fields(fields, field_size);
+            auto status_values = cfg["status-values"].as<seastar::sstring>();
+            if (!status_values.empty()) {
+                ForwardTrafficGen::FieldSpec status;
+                status.name = "status";
+                status.type = ForwardTrafficGen::FieldSpec::Type::String;
+                status.values = parse_status_values(status_values);
+                field_specs.push_back(std::move(status));
+            }
         }
 
         auto target = make_target_address(host, port, unix_path);
