@@ -2,11 +2,12 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
+
+#include <seastar/core/shared_ptr.hh>
 
 #include "rapid_ingestor_message_parser.hh"
 
@@ -20,7 +21,7 @@ struct RecordBacking {
 	virtual size_t retainedBytes() const noexcept = 0;
 };
 
-using RecordBackingRef = std::shared_ptr<const RecordBacking>;
+using RecordBackingRef = seastar::shared_ptr<const RecordBacking>;
 
 struct InternalRecordView {
 	TelemetrySignal signal = TelemetrySignal::Logs;
