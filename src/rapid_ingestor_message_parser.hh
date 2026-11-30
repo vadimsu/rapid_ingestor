@@ -1,7 +1,9 @@
 #pragma once
 #include <seastar/core/temporary_buffer.hh>
 #include <seastar/net/packet.hh>
+#include <seastar/core/print.hh>
 #include <string_view>
+#include <cstring>
 #include <iostream>
 #include <optional>
 #include <bit>

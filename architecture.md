@@ -62,6 +62,11 @@ Memory management:
 - Completeness of the next message is probed non-destructively (cursor snapshot/restore) before committing to parse it, so a partial message never corrupts parser state
 - `seastar::net::packet`'s fragment deleters are chained for the lifetime of the whole packet, so trimming/consuming fragments alone does not free memory - the engine periodically compacts the unconsumed tail into a fresh packet to actually reclaim memory from already-parsed data
 - Hard caps on tag length, entry counts, blob size, decompressed size and total unparsed backlog bound memory use regardless of what a (possibly adversarial) client declares; violations are treated as fatal and the connection is closed
+- Record ownership has three explicit modes:
+	- borrowed `InternalRecordView` values are zero-copy and valid only during the parser callback
+	- retained `OwnedRecord` values share an immutable backing owner and report the full retained byte count
+	- materialized `OwnedRecord` values copy field data into record-owned strings and do not retain parser buffers
+  Retention falls back to materialization when no backing owner is available. The backing owner is intentionally not exposed as a Seastar or MsgPack type; future protocol adapters can attach packet or decompression storage without changing the record contract. Retained bytes must be included in backpressure accounting because one record may keep unrelated records in the same input buffer alive.
 
 Configuration:
 
