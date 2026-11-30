@@ -1,6 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 project(rapid_ingestor)
-set(CMAKE_CXX_STANDARD 23)
+enable_testing()
+set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 find_package (Seastar REQUIRED)
@@ -20,8 +21,7 @@ include_directories(
 )
 link_directories(nghttp2/lib/.libs)
 
-add_executable (
-        rapid_ingestor
+set(RAPID_INGESTOR_CORE_SOURCES
 	src/rapid_ingestor_listener.cc
 	src/rapid_ingestor_forward_protocol.cc
 	src/rapid_ingestor_otel.cc
@@ -35,8 +35,11 @@ add_executable (
 	generated/opentelemetry/proto/collector/logs/v1/logs_service.pb.cc
 	generated/opentelemetry/proto/collector/trace/v1/trace_service.pb.cc
 	generated/opentelemetry/proto/collector/metrics/v1/metrics_service.pb.cc
-        src/rapid_ingestor.cc
 )
+
+add_executable(rapid_ingestor
+        ${RAPID_INGESTOR_CORE_SOURCES}
+        src/rapid_ingestor.cc)
 
 target_link_libraries (
         rapid_ingestor
@@ -49,3 +52,49 @@ target_link_libraries (
 set_target_properties(rapid_ingestor
         PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
+add_executable(pipeline_execution_plan_test
+        tests/pipeline_execution_plan_test.cc)
+target_include_directories(pipeline_execution_plan_test PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_definitions(pipeline_execution_plan_test PRIVATE
+        SEASTAR_SSTRING SEASTAR_HEAPPROF
+        SEASTAR_SCHEDULING_GROUPS_COUNT=16)
+target_link_libraries(pipeline_execution_plan_test PRIVATE Seastar::seastar)
+add_test(NAME pipeline_execution_plan_test
+        COMMAND pipeline_execution_plan_test)
+
+add_executable(pipeline_router_factory_test
+        ${RAPID_INGESTOR_CORE_SOURCES}
+        tests/pipeline_router_factory_test.cc)
+target_include_directories(pipeline_router_factory_test PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/seastar/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/json/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/nghttp2/lib/includes
+        ${CMAKE_CURRENT_SOURCE_DIR}/generated
+        ${CMAKE_CURRENT_SOURCE_DIR}/opentelemetry-proto/gen/cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/protobuf/src)
+target_link_libraries(pipeline_router_factory_test
+        PRIVATE libnghttp2.a
+        PRIVATE ZLIB::ZLIB
+        PRIVATE Seastar::seastar
+        PRIVATE protobuf::libprotobuf)
+target_compile_definitions(pipeline_router_factory_test PRIVATE
+        SEASTAR_SSTRING SEASTAR_HEAPPROF
+        SEASTAR_SCHEDULING_GROUPS_COUNT=16)
+add_test(NAME pipeline_router_factory_test
+        COMMAND pipeline_router_factory_test)
+
+add_executable(config_pipeline_test
+        tests/config_pipeline_test.cc)
+target_include_directories(config_pipeline_test PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/seastar/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/json/include)
+target_compile_definitions(config_pipeline_test PRIVATE
+        SEASTAR_SSTRING SEASTAR_HEAPPROF
+        SEASTAR_SCHEDULING_GROUPS_COUNT=16)
+target_link_libraries(config_pipeline_test PRIVATE Seastar::seastar)
+add_test(NAME config_pipeline_test
+        COMMAND config_pipeline_test)

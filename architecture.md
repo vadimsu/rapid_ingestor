@@ -65,14 +65,42 @@ Memory management:
 
 Configuration:
 
-- JSON config file (see benchmarking/config.json) declares `sources` (protocol: TCP/UNIX, currently TLS is parsed but not implemented) and `sinks` (ClickHouse connection: database_type/database_table/mode/host/port/dbname/username/password/target_column/encoding/columns - see below)
+- JSON config file (see benchmarking/config.json) supports both the legacy
+  arrays and a named Vector-style DAG. Named `sources`, `transforms`, and
+  sinks use `inputs` references; source ports are resolved by the registered
+  source component type. Named sources may declare additional mappings with a
+  `ports` object whose values are runtime tags. The compiler validates
+  references, duplicate IDs, cycles, and computes a deterministic topological
+  order. Unknown or conflicting ports fail during runtime-plan compilation.
+  Transforms are currently compiled only; execution will be added with the
+  pipeline runtime.
 - Example sink configs under `benchmarking/`, one per mode:
 	- `config.json` / `config_vm_loopback.json` / `config_unixdomain.json` - default single-column `raw_text` mode (unchanged `payload` column)
 	- `config_single_column_text.json` - single-column mode with a renamed `target_column` and explicit flat-text `encoding`
 	- `config_single_column_json.json` - single-column mode with a renamed `target_column`, `tag_map`'s `Map(String, String)` projection, and explicit JSON `encoding`
 	- `config_multi_column.json` - multi-column/superset-schema mode mixing string/int64/bool columns, one aliased column, and JSON coercion of a nested-map field
 	- `config_multi_column_aliasing.json` - multi-column mode focused purely on explicit aliasing (every `source` field renamed to a differently-named `target_column`)
-- Only the first usable source and the first sink in the config are currently started; multiple concurrent sources/sinks are not yet wired up
+- The current runtime adapter still starts the first usable source and first
+  sink. Runtime routing now follows the compiled graph and supports sink
+  fan-out. The runtime supports synchronous exact-equality `filter` transforms
+  over strings, signed integers, and booleans;
+  other transform types are rejected explicitly until their execution
+  semantics are implemented.
+
+- Runtime components use a dynamically constructed compiled execution plan.
+  Each node stores a process function, component state, and prebuilt numeric
+  edges. Source output-port checks are resolved during plan construction
+  without virtual calls, futures, or per-record component allocation.
+  ClickHouse nodes invoke the existing per-shard sink directly.
+- Process functions and named ports are registered by component type/name
+  during startup. A port registration maps a source type and configured port
+  name to its runtime tag. Tagged edges are indexed by their runtime tag, so
+  dispatch visits only the matching edge bucket plus untagged edges instead of
+  scanning every outgoing edge. The base execution plan is independent of
+  concrete sink and source types.
+- Factories return opaque runtime instances containing the process callback,
+  state ownership, lifecycle, backpressure, and statistics callbacks. The
+  router therefore does not construct concrete sink objects directly.
 
 Output: ClickHouse sink (native TCP protocol):
 

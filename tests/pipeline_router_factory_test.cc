@@ -1,0 +1,186 @@
+#include <iostream>
+#include <memory>
+
+#include "src/rapid_ingestor_listener.hh"
+
+namespace {
+
+struct MemoryState {
+	size_t received = 0;
+};
+
+struct FilterState {
+	RapidIngestor::PipelineStringFilter predicate;
+};
+
+void memory_process(RapidIngestor::PipelineExecutionPlan&, size_t, void* raw,
+	std::string_view, const RapidIngestor::StackLogFrame&) {
+	++static_cast<MemoryState*>(raw)->received;
+}
+
+void source_process(RapidIngestor::PipelineExecutionPlan& plan, size_t node,
+	void*, std::string_view tag, const RapidIngestor::StackLogFrame& frame) {
+	plan.emit(node, tag, frame);
+}
+
+void filter_process(RapidIngestor::PipelineExecutionPlan& plan, size_t node,
+	void* raw, std::string_view tag, const RapidIngestor::StackLogFrame& frame) {
+	if (static_cast<const FilterState*>(raw)->predicate.matches(frame)) {
+		plan.emit(node, tag, frame);
+	}
+}
+
+RapidIngestor::PipelineComponentRegistry::Instance memory_factory(
+	const RapidIngestor::PipelineComponent&, const RapidIngestor::Sink*) {
+	auto* state = new MemoryState;
+	std::shared_ptr<void> owner(state, [](void* raw) {
+		delete static_cast<MemoryState*>(raw);
+	});
+	return {&memory_process, state, std::move(owner), nullptr, nullptr, nullptr,
+		[](const void* raw) {
+			return static_cast<const MemoryState*>(raw)->received;
+		}};
+}
+
+RapidIngestor::PipelineComponentRegistry::Instance filter_factory(
+	const RapidIngestor::PipelineComponent& component, const RapidIngestor::Sink*) {
+	auto* state = new FilterState{
+		{std::string(component.filter_field),
+			std::string(component.filter_equals),
+			component.filter_integer,
+			component.filter_boolean,
+			component.filter_kind}};
+	std::shared_ptr<void> owner(state, [](void* raw) {
+		delete static_cast<FilterState*>(raw);
+	});
+	return {&filter_process, state, std::move(owner), nullptr, nullptr, nullptr,
+		nullptr};
+}
+
+RapidIngestor::StackLogFrame frame(std::string_view status) {
+	RapidIngestor::StackLogFrame value;
+	value.count = 1;
+	value.elements[0] = {
+		RapidIngestor::MsgPackType::String, "status", status};
+	return value;
+}
+
+RapidIngestor::StackLogFrame integer_frame(int32_t attempts) {
+	static thread_local char value[sizeof(attempts)];
+	value[0] = static_cast<char>((attempts >> 24) & 0xff);
+	value[1] = static_cast<char>((attempts >> 16) & 0xff);
+	value[2] = static_cast<char>((attempts >> 8) & 0xff);
+	value[3] = static_cast<char>(attempts & 0xff);
+	RapidIngestor::StackLogFrame result;
+	result.count = 1;
+	result.elements[0] = {
+		RapidIngestor::MsgPackType::Integer, "attempts",
+		std::string_view(value, sizeof(value))};
+	return result;
+}
+
+RapidIngestor::StackLogFrame boolean_frame(bool enabled) {
+	static thread_local char value;
+	value = enabled ? 1 : 0;
+	RapidIngestor::StackLogFrame result;
+	result.count = 1;
+	result.elements[0] = {
+		RapidIngestor::MsgPackType::Boolean, "enabled",
+		std::string_view(&value, 1)};
+	return result;
+}
+
+}
+
+int main() {
+	using namespace RapidIngestor;
+
+	PipelineComponentRegistry components;
+	components.registerType("forward", &source_process);
+	components.registerType("opentelemetry", &source_process);
+	components.registerType("custom_source", &source_process);
+	components.registerFactory("filter", &filter_factory);
+	components.registerFactory("memory_sink", &memory_factory);
+
+	PipelinePortRegistry ports;
+	ports.registerPort("opentelemetry", "traces", "otel.trace");
+
+	PipelineGraph graph;
+	graph.add({"source", "opentelemetry", {}});
+	graph.add({"keep_errors", "filter", {"source.traces"}, "status", "error"});
+	graph.add({"sink_a", "memory_sink", {"keep_errors"}});
+	graph.add({"sink_b", "memory_sink", {"keep_errors"}});
+	graph.validate();
+
+	Sink sink_a;
+	sink_a.id = "sink_a";
+	Sink sink_b;
+	sink_b.id = "sink_b";
+	PipelineRouter router({sink_a, sink_b}, std::move(graph), "source",
+		components, ports);
+
+	router.add("otel.trace", frame("ok"));
+	if (router.rowsInserted() != 0) {
+		std::cerr << "non-matching record reached a sink\n";
+		return 1;
+	}
+
+	router.add("otel.trace", frame("error"));
+	if (router.rowsInserted() != 2) {
+		std::cerr << "matching record did not fan out to both sinks\n";
+		return 1;
+	}
+
+	PipelineGraph typed_graph;
+	typed_graph.add({"source", "opentelemetry", {}});
+	typed_graph.add({"keep_attempts", "filter", {"source.traces"},
+		"attempts", {}, 42, false, PipelineFilterValueKind::Integer});
+	typed_graph.add({"typed_sink", "memory_sink", {"keep_attempts"}});
+	typed_graph.validate();
+	Sink typed_sink;
+	typed_sink.id = "typed_sink";
+	PipelineRouter typed_router({typed_sink}, std::move(typed_graph), "source",
+		components, ports);
+	typed_router.add("otel.trace", integer_frame(41));
+	typed_router.add("otel.trace", integer_frame(42));
+	if (typed_router.rowsInserted() != 1) {
+		std::cerr << "integer filter did not match through router\n";
+		return 1;
+	}
+
+	PipelineGraph boolean_graph;
+	boolean_graph.add({"source", "opentelemetry", {}});
+	boolean_graph.add({"keep_enabled", "filter", {"source.traces"},
+		"enabled", {}, 0, true, PipelineFilterValueKind::Boolean});
+	boolean_graph.add({"boolean_sink", "memory_sink", {"keep_enabled"}});
+	boolean_graph.validate();
+	Sink boolean_sink;
+	boolean_sink.id = "boolean_sink";
+	PipelineRouter boolean_router({boolean_sink}, std::move(boolean_graph), "source",
+		components, ports);
+	boolean_router.add("otel.trace", boolean_frame(false));
+	boolean_router.add("otel.trace", boolean_frame(true));
+	if (boolean_router.rowsInserted() != 1) {
+		std::cerr << "boolean filter did not match through router\n";
+		return 1;
+	}
+
+	PipelinePortRegistry custom_ports;
+	custom_ports.registerPort("custom_source", "events", "custom.events");
+	PipelineGraph custom_graph;
+	custom_graph.add({"source", "custom_source", {}});
+	custom_graph.add({"custom_sink", "memory_sink", {"source.events"}});
+	custom_graph.validate();
+	Sink custom_sink;
+	custom_sink.id = "custom_sink";
+	PipelineRouter custom_router({custom_sink}, std::move(custom_graph), "source",
+		components, custom_ports);
+	custom_router.add("custom.events", frame("custom"));
+	if (custom_router.rowsInserted() != 1) {
+		std::cerr << "custom registered port did not route\n";
+		return 1;
+	}
+
+	std::cout << "pipeline router factory tests passed\n";
+	return 0;
+}

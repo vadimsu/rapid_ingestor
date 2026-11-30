@@ -11,3 +11,74 @@ counts can lag message counts while ClickHouse batches are being flushed.
 After building `rapid_ingestor` and `otel_traffic_gen` in `build/`, run
 `python3 tests/otel_integration_test.py` to test traces, metrics, logs,
 connection cleanup, and failure handling without a ClickHouse server.
+
+## Pipeline configuration
+
+The collector accepts the legacy array configuration and a named,
+Vector-style graph configuration. Named components use `inputs` references;
+source output ports for OTLP are `traces`, `metrics`, and `logs`.
+
+```json
+{
+  "version": 1,
+  "sources": {
+    "otel_in": {
+      "type": "opentelemetry",
+      "grpc": { "address": "127.0.0.1:4317" },
+      "ports": {
+        "traces": "otel.trace"
+      }
+    }
+  },
+  "transforms": {
+    "keep_errors": {
+      "type": "filter",
+      "inputs": ["otel_in.traces"]
+    }
+  },
+  "sinks": {
+    "clickhouse": {
+      "type": "clickhouse",
+      "inputs": ["keep_errors"],
+      "database_table": "otel"
+    }
+  }
+}
+```
+
+Configuration loading validates component IDs, references, cycles, and
+deterministic topological ordering. Source-port references are resolved by the
+startup component/port registries, so unknown ports fail explicitly when the
+runtime plan is compiled. Runtime routing follows the compiled graph and
+supports sink fan-out. The synchronous `filter` transform is supported for exact equality predicates
+over strings, signed integers, and booleans; other transform types are still
+rejected explicitly until their execution semantics are implemented:
+
+```json
+{
+  "type": "filter",
+  "inputs": ["otel_in.traces"],
+  "condition": { "field": "severity", "equals": "error" }
+}
+```
+
+Runtime routing is built from a dynamically constructed but compiled
+execution plan. Each node stores a preselected process function and opaque
+component state; source and pass-through nodes dispatch through prebuilt
+numeric edges, while ClickHouse nodes call the existing synchronous sink API
+directly. No virtual call, future, per-record heap allocation, or cross-core
+handoff is introduced by this component layer.
+
+Component process functions and typed named output ports are supplied by
+registries at startup. A source may also declare its port mappings in the
+configuration; these are merged into the per-pipeline registry. A port
+registration maps a source component type and port name to its runtime tag.
+Tagged edges are compiled into `tag -> edge-index` buckets, while
+untagged edges use a separate direct bucket. Consequently, a record does not
+scan all outgoing edges to find matching ports; adding a new component or
+declared port does not require changing the execution-plan base class.
+
+Component factories own runtime state and expose lifecycle, backpressure, and
+statistics callbacks through opaque instances. The router does not construct
+or manage a concrete sink type; adding another sink requires registering its
+factory and callbacks rather than modifying the execution plan.
