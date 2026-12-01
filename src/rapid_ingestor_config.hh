@@ -40,6 +40,8 @@ namespace RapidIngestor{
 		PipelineFilterValueKind filter_kind = PipelineFilterValueKind::String;
 		std::vector<std::pair<seastar::sstring, seastar::sstring>> output_ports;
 		std::vector<PipelineRouteRule> route_rules;
+		nlohmann::json plugin_config;
+		bool is_sink = false;
 	};
 
 	class PipelineGraph {
@@ -79,7 +81,7 @@ namespace RapidIngestor{
 								auto source_id = input.substr(0, separator);
 								auto source_it = _by_id.find(source_id);
 								if (source_it != _by_id.end() &&
-									_components[source_it->second].type != "clickhouse") {
+									!_components[source_it->second].is_sink) {
 									continue;
 								}
 							}
@@ -89,7 +91,7 @@ namespace RapidIngestor{
 								"component '{}' references unknown input '{}'",
 								_components[index].id, input));
 						}
-						if (_components[it->second].type == "clickhouse") {
+						if (_components[it->second].is_sink) {
 							throw std::invalid_argument(fmt::format(
 								"component '{}' cannot use sink '{}' as an input",
 								_components[index].id, input));
@@ -433,6 +435,7 @@ namespace RapidIngestor{
 		        			// are normalized above.
 		        			PipelineComponent component{id, protocol, {}};
 		        			component.output_ports = output_ports_value(value);
+                        component.plugin_config = value;
 		        			_pipeline.add(std::move(component));
 		        		}
 		        	}
@@ -475,17 +478,17 @@ namespace RapidIngestor{
 		        		}
 		        		for (const auto& [id, value] : sinks.items()) {
 		        			auto sink = parse_named_sink(id, value);
-		        			if (sink.database_type != "clickhouse") {
-		        				throw std::invalid_argument(fmt::format(
-		        					"sink '{}' has unsupported type '{}'", id, sink.database_type));
-		        			}
 		        			if (sink.inputs.empty()) {
 		        				throw std::invalid_argument(fmt::format(
 		        					"sink '{}' must have at least one input", id));
 		        			}
 		        			_sinks.addSink(sink);
-		        			_pipeline.add({id, string_value(value, "type", "clickhouse"),
-		        				sink.inputs});
+                        PipelineComponent component{
+                            id, string_value(value, "type", "clickhouse"),
+                            sink.inputs};
+                        component.plugin_config = value;
+                        component.is_sink = true;
+                        _pipeline.add(std::move(component));
 		        		}
 		        	}
 
@@ -503,12 +506,8 @@ namespace RapidIngestor{
 		        				throw std::invalid_argument(fmt::format(
 		        					"transform '{}' must have a type", id));
 		        			}
-		        			if (type != "filter" && type != "remap" && type != "route" &&
-		        				type != "rename") {
-		        				throw std::invalid_argument(fmt::format(
-		        					"transform '{}' has unsupported type '{}'", id, type));
-		        			}
 		        			PipelineComponent component{id, type, inputs_value(value)};
+                        component.plugin_config = value;
 		        			if (type == "route") {
 		        				auto routes = value.find("routes");
 		        				if (routes == value.end() || !routes->is_object() ||
@@ -753,10 +752,13 @@ namespace RapidIngestor{
 					}
 					for (size_t i = 0; i < _sinks.size(); ++i) {
 						_sinks[i].id = fmt::format("sink_{}", i);
-						_pipeline.add({fmt::format("sink_{}", i), _sinks[i].database_type,
+						PipelineComponent component{
+							fmt::format("sink_{}", i), _sinks[i].database_type,
 							i == 0 ? std::vector<seastar::sstring>{
 								fmt::format("source_{}", std::min(i, _sources.size() - 1))} :
-								std::vector<seastar::sstring>{}});
+								std::vector<seastar::sstring>{}};
+						component.is_sink = true;
+						_pipeline.add(std::move(component));
 					}
 				}
 				_pipeline.validate();

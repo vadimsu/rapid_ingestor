@@ -13,6 +13,13 @@ struct FilterState {
 	RapidIngestor::PipelineStringFilter predicate;
 };
 
+std::string plugin_config_field;
+
+struct PluginState {
+	RapidIngestor::PipelineOutputPort output;
+	size_t received = 0;
+};
+
 void memory_process(RapidIngestor::PipelineExecutionPlan&, size_t, void* raw,
 	std::string_view, const RapidIngestor::StackLogFrame&) {
 	++static_cast<MemoryState*>(raw)->received;
@@ -40,6 +47,37 @@ RapidIngestor::PipelineComponentRegistry::Instance memory_factory(
 		[](const void* raw) {
 			return static_cast<const MemoryState*>(raw)->received;
 		}};
+}
+
+bool plugin_init(RapidIngestor::PluginInfo& info) {
+	info.name = "test_plugin";
+	info.apiVersion = "1";
+	info.capabilities.acceptsRecords = true;
+	info.capabilities.supportsBackpressure = true;
+	return info.core.pluginApiVersion == 1 &&
+		info.core.supportsMaterializedRecords;
+}
+
+void plugin_bind(void* raw, const RapidIngestor::PluginContext& context) {
+	static_cast<PluginState*>(raw)->output = context.output();
+}
+
+void plugin_process(void* raw, const RapidIngestor::InternalRecordView& record,
+	const RapidIngestor::PluginContext&) {
+	auto* state = static_cast<PluginState*>(raw);
+	++state->received;
+	state->output.emit(record);
+}
+
+RapidIngestor::PipelineComponentRegistry::Instance plugin_factory(
+	const nlohmann::json& config) {
+	plugin_config_field = config.value("field", "");
+	auto* state = new PluginState;
+	std::shared_ptr<void> owner(state, [](void* raw) {
+		delete static_cast<PluginState*>(raw);
+	});
+	return {nullptr, state, std::move(owner), nullptr, nullptr, nullptr, nullptr,
+		&plugin_process, &plugin_bind};
 }
 
 RapidIngestor::PipelineComponentRegistry::Instance filter_factory(
@@ -123,15 +161,49 @@ int main() {
 	components.registerFactory("filter", &filter_factory);
 	components.registerFactory("route", &route_factory);
 	components.registerFactory("memory_sink", &memory_factory);
+	components.registerPlugin("custom_plugin", &plugin_init, &plugin_factory);
+
+	auto plugin_info = components.pluginInfo("custom_plugin");
+	if (!plugin_info || plugin_info->name != "test_plugin" ||
+		!plugin_info->capabilities.supportsBackpressure) {
+		std::cerr << "plugin metadata was not registered\n";
+		return 1;
+	}
+	PipelineComponent plugin_component{"plugin", "custom_plugin", {}};
+	plugin_component.plugin_config = {{"field", "status"}};
+	auto plugin_instance = components.create(plugin_component, nullptr);
+	if (plugin_config_field != "status" || !plugin_instance.pluginProcess) {
+		std::cerr << "plugin factory did not receive its configuration\n";
+		return 1;
+	}
 
 	PipelinePortRegistry ports;
 	ports.registerPort("opentelemetry", "traces", "otel.trace");
 
+	PipelineGraph plugin_graph;
+	plugin_graph.add({"source", "opentelemetry", {}});
+	PipelineComponent plugin_node{"plugin_node", "custom_plugin", {"source"}};
+	plugin_node.plugin_config = {{"field", "status"}};
+	plugin_graph.add(std::move(plugin_node));
+	plugin_graph.add({"plugin_sink", "memory_sink", {"plugin_node"}});
+	plugin_graph.validate();
+	Sink plugin_sink;
+	plugin_sink.id = "plugin_sink";
+	PipelineRouter plugin_router({plugin_sink}, std::move(plugin_graph),
+		"source", components, ports);
+	plugin_router.add("otel.trace", frame("plugin"));
+	if (plugin_router.rowsInserted() != 1) {
+		std::cerr << "plugin output handle did not emit to downstream sink\n";
+		return 1;
+	}
+
 	PipelineGraph graph;
 	graph.add({"source", "opentelemetry", {}});
 	graph.add({"keep_errors", "filter", {"source.traces"}, "status", "error"});
-	graph.add({"sink_a", "memory_sink", {"keep_errors"}});
-	graph.add({"sink_b", "memory_sink", {"keep_errors"}});
+	graph.add({"keep_errors_again", "filter", {"keep_errors"},
+		"status", "error"});
+	graph.add({"sink_a", "memory_sink", {"keep_errors_again"}});
+	graph.add({"sink_b", "memory_sink", {"keep_errors_again"}});
 	graph.validate();
 
 	Sink sink_a;

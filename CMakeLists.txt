@@ -22,6 +22,7 @@ include_directories(
 link_directories(nghttp2/lib/.libs)
 
 set(RAPID_INGESTOR_CORE_SOURCES
+	src/rapid_ingestor_pipeline.cc
 	src/rapid_ingestor_listener.cc
 	src/rapid_ingestor_forward_protocol.cc
 	src/rapid_ingestor_otel.cc

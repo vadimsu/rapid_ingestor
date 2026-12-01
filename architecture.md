@@ -106,6 +106,22 @@ Configuration:
 - Factories return opaque runtime instances containing the process callback,
   state ownership, lifecycle, backpressure, and statistics callbacks. The
   router therefore does not construct concrete sink objects directly.
+- The internal plugin registration seam extends the component registry with
+  capability negotiation (`PluginInfo`), plugin initialization, and factories
+  that receive only the component's JSON configuration subtree. Plugin names
+  are the same strings used by configuration `type` fields. Legacy built-in
+  factories remain supported while plugin factories are introduced.
+- Plugin configuration is validated for registration and capability metadata
+  before a per-component factory is invoked. A borrowed record view remains
+  shard-local and callback-scoped; cross-core or asynchronous plugins must
+  first create an owned record and transfer that ownership explicitly.
+- Plugin factories may return an `onData` callback and an optional bind
+  callback. After graph edges are compiled, the core gives the bind callback
+  prebound default and named output handles. Plugins should retain those
+  handles during binding and emit records through them; output names are not
+  resolved on the per-record path. Missing named ports fail during binding,
+  while the default output represents the component's untagged downstream
+  edges.
 
 Output: ClickHouse sink (native TCP protocol):
 
