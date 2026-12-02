@@ -1,6 +1,7 @@
 #include "rapid_ingestor_connection.hh"
 #include "rapid_ingestor_unix_af_helper.hh"
 #include "rapid_ingestor_tcp_af_helper.hh"
+#include "rapid_ingestor_tls_af_helper.hh"
 #include "rapid_ingestor_otel.hh"
 #include "rapid_ingestor_forward_protocol.hh"
 #include "rapid_ingestor_listener.hh"
@@ -9,7 +10,8 @@ namespace RapidIngestor {
 
 seastar::future<> Listener::listen(seastar::sstring ip, uint16_t port,
 	std::vector<Sink> sinks, PipelineGraph graph,
-	seastar::sstring source_id, seastar::sstring protocol_type) {
+	seastar::sstring source_id, seastar::sstring protocol_type,
+	seastar::sstring key, seastar::sstring cert, seastar::sstring trusted) {
 	try {
 		_router = seastar::make_lw_shared<PipelineRouter>(
 			std::move(sinks), std::move(graph), std::move(source_id));
@@ -30,7 +32,30 @@ seastar::future<> Listener::listen(seastar::sstring ip, uint16_t port,
 		seastar::remove_file(fmt::format("{}", ip));
 		_afHelper = seastar::make_shared<RapidIngestor::UnixAfHelper>(ip, port);
 	} else {
-		_afHelper = seastar::make_shared<RapidIngestor::TcpAfHelper>(ip, port);
+		seastar::shared_ptr<seastar::tls::server_credentials> credentials;
+		if (!key.empty() || !cert.empty() || !trusted.empty()) {
+			if (key.empty() || cert.empty()) {
+				throw std::invalid_argument(
+					"TLS requires both certificate and private key");
+			}
+			credentials = seastar::make_shared<
+				seastar::tls::server_credentials>();
+			co_await credentials->set_x509_key_file(
+				cert, key, seastar::tls::x509_crt_format::PEM);
+			if (!trusted.empty()) {
+				co_await credentials->set_x509_trust_file(
+					trusted, seastar::tls::x509_crt_format::PEM);
+				credentials->set_client_auth(
+					seastar::tls::client_auth::REQUIRE);
+			}
+		}
+		if (credentials) {
+			_afHelper = seastar::make_shared<RapidIngestor::TlsAfHelper>(
+				ip, port, std::move(credentials));
+		} else {
+			_afHelper = seastar::make_shared<RapidIngestor::TcpAfHelper>(
+				ip, port);
+		}
 	}
 	co_await seastar::do_until([this] {
 		return false;

@@ -142,7 +142,13 @@ Output: ClickHouse sink (native TCP protocol):
 Current status / not yet implemented:
 
 - ClickHouse sink: implemented for all 4 single-column modes plus the multi-column/superset-schema mode, but no retry/reconnect on connection loss or insert failure, no per-tag routing to multiple tables/modes, no backpressure into the receive path
-- TLS listener support: not implemented (parsed from config, logged as unsupported)
+- TLS listener support: enabled for TCP sources when `certificate` and `key`
+  are configured. PEM credentials are loaded before accepting connections;
+  `trusted` optionally enables mutual TLS and requires a client certificate
+  signed by that trust store. Unix-domain sources remain unencrypted.
+- The Forward and OTLP traffic generators support `--tls-ca` for server
+  verification and optional `--tls-cert`/`--tls-key` client credentials for
+  mutual TLS. Plaintext remains the default.
 - Data manipulation plugins: none yet
 
 Testing and benchmarking:

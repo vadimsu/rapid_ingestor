@@ -29,7 +29,9 @@ namespace RapidIngestor{
 			// connections and wired into every accepted Protocol.
 			seastar::future<> listen(seastar::sstring ip, uint16_t port,
 				std::vector<Sink> sinks, PipelineGraph graph,
-				seastar::sstring source_id, seastar::sstring protocol_type);
+				seastar::sstring source_id, seastar::sstring protocol_type,
+				seastar::sstring key = {}, seastar::sstring cert = {},
+				seastar::sstring trusted = {});
 			seastar::future<> onProtocolDone(seastar::shared_ptr<IProtocol> protocol);
 			RapidIngestorStats getStats();
 		private:

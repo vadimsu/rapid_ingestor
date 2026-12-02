@@ -61,7 +61,8 @@ int main(int argc, char **argv){
 						std::vector<RapidIngestor::Sink> sink_configs(sinks.begin(), sinks.end());
 						return listener->invoke_on_all(&RapidIngestor::Listener::listen,
 							source.ipaddr, source.port, std::move(sink_configs),
-							config->getPipeline(), source_id, source.protocol).handle_exception([](std::exception_ptr ep){
+							config->getPipeline(), source_id, source.protocol,
+							source.key, source.cert, source.trusted).handle_exception([](std::exception_ptr ep){
 							fmt::print("{} {} {}\n",__FILE__,__LINE__,ep);
 							return seastar::make_ready_future<>();
 						});
