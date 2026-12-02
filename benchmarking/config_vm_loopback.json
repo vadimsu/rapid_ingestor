@@ -7,12 +7,28 @@
 		"fluent_forward_in":{
 			"type":"fluent_forward",
 			"tcp":{ "address": "127.0.0.1:24224"}
+		},
+		"otel_tls_in":{
+			"type":"opentelemetry",
+			"payload_protocol":"otel",
+			"transport":"tls",
+			"grpc":{ "address": "127.0.0.1:8889"},
+			"certificate":"mtls_server.crt",
+			"key":"mtls_server.key"
+		},
+		"fluent_forward_tls_in":{
+			"type":"fluent_forward",
+			"payload_protocol":"forward",
+			"transport":"tls",
+			"tcp":{ "address": "127.0.0.1:24225"},
+			"certificate":"mtls_server.crt",
+			"key":"mtls_server.key"
 		}
 	},
 	"transforms": {
                 "status_router": {
                         "type": "route",
-                        "inputs": ["fluent_forward_in"],
+                        "inputs": ["fluent_forward_in", "fluent_forward_tls_in"],
                         "routes": {
                                 "errors": {
                                         "field": "status",

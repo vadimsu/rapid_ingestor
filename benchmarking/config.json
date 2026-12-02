@@ -7,12 +7,30 @@
 		"fluent_forward_in":{
 			"type":"fluent_forward",
 			"tcp":{ "address": "127.0.0.1:24224"}
+		},
+		"otel_tls_in":{
+			"type":"opentelemetry",
+			"payload_protocol":"otel",
+			"transport":"tls",
+			"grpc":{ "address": "127.0.0.1:8889"},
+			"certificate":"mtls_server.crt",
+			"key":"mtls_server.key",
+			"trusted":"mtls_ca.crt"
+		},
+		"fluent_forward_tls_in":{
+			"type":"fluent_forward",
+			"payload_protocol":"forward",
+			"transport":"tls",
+			"tcp":{ "address": "127.0.0.1:24225"},
+			"certificate":"mtls_server.crt",
+			"key":"mtls_server.key",
+			"trusted":"mtls_ca.crt"
 		}
 	},
 	"transforms": {
                 "status_router": {
                         "type": "route",
-                        "inputs": ["fluent_forward_in"],
+                        "inputs": ["fluent_forward_in","fluent_forward_tls_in"],
                         "routes": {
                                 "errors": {
                                         "field": "status",
@@ -28,7 +46,7 @@
 	"sinks":{
 		"clickhouse_otel":{
 			"type":"clickhouse",
-			"inputs":["otel_in.traces"],
+			"inputs":["otel_in.traces","otel_tls_in.traces"],
 			"database_table":"otel",
 			"mode":"raw_text",
 			"host":"127.0.0.1",

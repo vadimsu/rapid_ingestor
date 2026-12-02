@@ -33,8 +33,9 @@ default benchmark payload:
     --batches 1000
 ```
 
-For a TLS listener, provide the CA used to sign the server certificate. Add
-`--tls-cert` and `--tls-key` when the listener is configured for mutual TLS:
+For a TLS listener, provide the CA used to sign the server certificate with
+`--tls-ca` (or `--trusted`). Add `--tls-cert` (or `--certificate`) and
+`--tls-key` (or `--key`) when the listener is configured for mutual TLS:
 
 ```sh
 ./bin/forward_traffic_gen --host 127.0.0.1 --port 24224 \

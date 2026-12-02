@@ -169,11 +169,11 @@ int main(int argc, char** argv) {
         ("batches", bpo::value<uint64_t>()->default_value(0), "batches per connection, 0 = unlimited")
         ("duration", bpo::value<uint32_t>()->default_value(0), "seconds to run, 0 = unlimited")
         ("rate", bpo::value<uint32_t>()->default_value(0), "max batches/sec per connection, 0 = unlimited")
-        ("tls-ca", bpo::value<seastar::sstring>()->default_value({}),
+        ("tls-ca,trusted", bpo::value<seastar::sstring>()->default_value({}),
             "PEM CA file for TLS server verification")
-        ("tls-cert", bpo::value<seastar::sstring>()->default_value({}),
+        ("tls-cert,certificate", bpo::value<seastar::sstring>()->default_value({}),
             "PEM client certificate for mutual TLS")
-        ("tls-key", bpo::value<seastar::sstring>()->default_value({}),
+        ("tls-key,key", bpo::value<seastar::sstring>()->default_value({}),
             "PEM client private key for mutual TLS")
         ("tls-server-name", bpo::value<seastar::sstring>()->default_value("localhost"),
             "TLS server name used for certificate verification");
