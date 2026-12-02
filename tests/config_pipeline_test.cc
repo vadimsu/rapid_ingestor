@@ -121,6 +121,50 @@ seastar::future<> read_route_config(const std::string& path) {
 			});
 }
 
+std::string write_tls_config() {
+	std::string path = "/tmp/rapid_ingestor_config_pipeline_" +
+		std::to_string(static_cast<long long>(::getpid())) + "_tls.json";
+	nlohmann::json config;
+	config["sources"]["source"] = {
+		{"type", "TLS"},
+		{"payload_protocol", "forward"},
+		{"transport", "tls"},
+		{"address", "127.0.0.1:24224"},
+		{"certificate", "/tmp/server.crt"},
+		{"key", "/tmp/server.key"},
+		{"trusted", "/tmp/ca.crt"}};
+	config["sinks"]["sink"]["type"] = "clickhouse";
+	config["sinks"]["sink"]["inputs"] = {"source"};
+	config["sinks"]["sink"]["table"] = "events";
+	std::ofstream output(path);
+	if (!output) {
+		throw std::runtime_error("failed to create TLS configuration");
+	}
+	output << config.dump();
+	return path;
+}
+
+seastar::future<> read_tls_config(const std::string& path) {
+	auto config = seastar::make_lw_shared<Config>(path);
+	return config->read().then_wrapped(
+		[config, path](auto result) {
+			std::remove(path.c_str());
+			if (result.failed()) {
+				return seastar::make_exception_future<>(
+					std::runtime_error("TLS configuration failed to parse"));
+			}
+			const auto& source = config->getSources()[0];
+			if (source.protocol != "forward" ||
+				source.cert != "/tmp/server.crt" ||
+				source.key != "/tmp/server.key" ||
+				source.trusted != "/tmp/ca.crt") {
+				return seastar::make_exception_future<>(
+					std::runtime_error("TLS source configuration was not preserved"));
+			}
+			return seastar::make_ready_future<>();
+		});
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -132,6 +176,7 @@ int main(int argc, char** argv) {
 		auto missing_path = write_config("missing", "null");
 		auto unsupported_path = write_config("unsupported", "[]");
 		auto route_path = write_route_config();
+		auto tls_path = write_tls_config();
 
 		return read_config(string_path, false, PipelineFilterValueKind::String)
 			.then([integer_path] {
@@ -148,6 +193,8 @@ int main(int argc, char** argv) {
 					PipelineFilterValueKind::String);
 			}).then([route_path] {
 				return read_route_config(route_path);
+			}).then([tls_path] {
+				return read_tls_config(tls_path);
 			}).then_wrapped([](auto result) {
 				result.get();
 				std::cout << "configuration pipeline tests passed\n";

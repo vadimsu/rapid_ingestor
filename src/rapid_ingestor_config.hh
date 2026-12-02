@@ -416,6 +416,20 @@ namespace RapidIngestor{
 		        			auto type = string_value(value, "type");
 		        			auto protocol = string_value(value, "protocol", type);
 		        			std::transform(protocol.begin(), protocol.end(), protocol.begin(), ::tolower);
+                        auto transport = string_value(value, "transport", "tcp");
+                        std::transform(transport.begin(), transport.end(),
+                                transport.begin(), ::tolower);
+                        if (transport != "tcp" && transport != "tls") {
+                                throw std::invalid_argument(fmt::format(
+                                        "source '{}' has unsupported transport '{}'",
+                                        id, transport));
+                        }
+                        if (protocol == "tls") {
+                                protocol = string_value(
+                                        value, "payload_protocol", "forward");
+                                std::transform(protocol.begin(), protocol.end(),
+                                        protocol.begin(), ::tolower);
+                        }
 		        			if (protocol == "opentelemetry" || protocol == "otel") {
 		        				protocol = "otel";
 		        				type = "opentelemetry";
@@ -426,10 +440,18 @@ namespace RapidIngestor{
 		        				throw std::invalid_argument(fmt::format(
 		        					"source '{}' has unsupported protocol '{}'", id, protocol));
 		        			}
+                        auto key = string_value(value, "key");
+                        auto cert = string_value(value, "certificate");
+                        auto trusted = string_value(value, "trusted");
+                        if (transport == "tls" &&
+                                (key.empty() || cert.empty())) {
+                                throw std::invalid_argument(fmt::format(
+                                        "TLS source '{}' requires certificate and key",
+                                        id));
+                        }
 		        			auto address = address_value(value, protocol == "otel" ? "grpc" : "tcp");
-		        			_sources.addSource(protocol, address.first, string_value(value, "key"),
-		        				string_value(value, "certificate"), string_value(value, "trusted"),
-		        				address.second, id);
+                        _sources.addSource(protocol, address.first, key, cert, trusted,
+                                address.second, id);
 		        			// Store the canonical runtime protocol in the graph. The
 		        			// user-facing aliases (fluent_forward, fluent, tcp, etc.)
 		        			// are normalized above.
