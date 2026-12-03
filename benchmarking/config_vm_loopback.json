@@ -14,7 +14,8 @@
 			"transport":"tls",
 			"grpc":{ "address": "127.0.0.1:8889"},
 			"certificate":"mtls_server.crt",
-			"key":"mtls_server.key"
+			"key":"mtls_server.key",
+			"trusted":"mtls_ca.crt"
 		},
 		"fluent_forward_tls_in":{
 			"type":"fluent_forward",
@@ -22,7 +23,8 @@
 			"transport":"tls",
 			"tcp":{ "address": "127.0.0.1:24225"},
 			"certificate":"mtls_server.crt",
-			"key":"mtls_server.key"
+			"key":"mtls_server.key",
+			"trusted":"mtls_ca.crt"
 		}
 	},
 	"transforms": {
