@@ -15,6 +15,7 @@
 namespace RapidIngestor{
 
 	class IProtocol;
+	class InputAdmission;
 	typedef enum {
 		FORWARD_PROTOCOL
 	}ProtocolType;
@@ -31,13 +32,17 @@ namespace RapidIngestor{
 				std::vector<Sink> sinks, PipelineGraph graph,
 				seastar::sstring source_id, seastar::sstring protocol_type,
 				seastar::sstring key, seastar::sstring cert,
-				seastar::sstring trusted);
+				seastar::sstring trusted, size_t max_input_bytes = 64ull * 1024 * 1024,
+				size_t max_connections = 1024,
+				size_t rate_limit_bytes_per_second = 0,
+				size_t rate_limit_burst_bytes = 0);
 			seastar::future<> onProtocolDone(seastar::shared_ptr<IProtocol> protocol);
 			RapidIngestorStats getStats();
 		private:
 			seastar::shared_ptr<AfHelper> _afHelper;
 			std::unordered_map<seastar::socket_address, seastar::shared_ptr<IProtocol>> _protocols;
 			RapidIngestorStats _stats;
+			seastar::shared_ptr<InputAdmission> _admission;
 			seastar::lw_shared_ptr<PipelineRouter> _router;
 			ProtocolType _protocol_type;
 	};

@@ -154,6 +154,14 @@ Current status / not yet implemented:
   `tls_cert` and `tls_key` optionally provide client credentials for mutual
   TLS and must be supplied together. `tls_server_name` controls hostname
   verification and defaults to the configured ClickHouse host.
+- Source admission controls are configurable per source:
+  - `max_input_bytes` caps total bytes accepted on one connection (`0` disables
+    the cap; default `64 MiB`).
+  - `max_connections` caps active connections on each shard (`0` disables the
+    cap; default `1024`); excess connections are closed immediately.
+  - `rate_limit_bytes_per_second` enables a per-shard token-bucket input limit;
+    `rate_limit_burst_bytes` optionally sets its burst size. Both rate fields
+    default to `0` (unlimited).
 - Data manipulation plugins: none yet
 
 Testing and benchmarking:

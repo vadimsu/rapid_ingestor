@@ -72,7 +72,10 @@ int main(int argc, char **argv){
 							return local_listener.listen(
 								source.ipaddr, source.port, sink_configs, pipeline,
 								source_id, source.protocol, source.key,
-								source.cert, source.trusted);
+								source.cert, source.trusted,
+								source.max_input_bytes, source.max_connections,
+								source.rate_limit_bytes_per_second,
+								source.rate_limit_burst_bytes);
 							}).handle_exception(
 							[source](std::exception_ptr ep) {
 							fmt::print(stderr,

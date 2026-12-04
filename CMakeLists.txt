@@ -111,3 +111,15 @@ target_compile_definitions(record_ownership_test PRIVATE
 target_link_libraries(record_ownership_test PRIVATE Seastar::seastar)
 add_test(NAME record_ownership_test
         COMMAND record_ownership_test)
+
+add_executable(admission_control_test
+        tests/admission_control_test.cc)
+target_include_directories(admission_control_test PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/seastar/include)
+target_compile_definitions(admission_control_test PRIVATE
+        SEASTAR_SSTRING SEASTAR_HEAPPROF
+        SEASTAR_SCHEDULING_GROUPS_COUNT=16)
+target_link_libraries(admission_control_test PRIVATE Seastar::seastar)
+add_test(NAME admission_control_test
+        COMMAND admission_control_test)

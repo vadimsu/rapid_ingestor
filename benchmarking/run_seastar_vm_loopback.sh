@@ -20,4 +20,4 @@ ulimit -n 65535
 #./bin/rapid_ingestor --config ./config.json --reactor-backend linux-aio --overprovisioned -c 12 --idle-poll-time-us 10
 #
 #../bin/rapid_ingestor --config ./config.json --reactor-backend epoll --overprovisioned -m 2G --reserve-memory 1G --cpus 0-3
-../bin/rapid_ingestor --config ./config_vm_loopback.json --overprovisioned --cpus 0-7
+../bin/rapid_ingestor --config ./config_vm_loopback_sink_tls.json --overprovisioned --cpus 0-7

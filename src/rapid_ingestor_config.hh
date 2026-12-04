@@ -125,6 +125,10 @@ namespace RapidIngestor{
 		seastar::sstring cert;
 		seastar::sstring trusted;
 		uint16_t port;
+		size_t max_input_bytes = 64ull * 1024 * 1024;
+		size_t max_connections = 1024;
+		size_t rate_limit_bytes_per_second = 0;
+		size_t rate_limit_burst_bytes = 0;
 	};
 	class Sources {
 		public:
@@ -133,9 +137,9 @@ namespace RapidIngestor{
 
 			Sources(){fmt::print("_source {}\n",_sources.size());}
 			~Sources(){fmt::print("{} {}\n",__func__,__LINE__);}
-			void addSource(const seastar::sstring& protocol, const seastar::sstring& ipaddr, const seastar::sstring& key, const seastar::sstring& cert, const seastar::sstring& trusted, uint16_t port, const seastar::sstring& id = {}){
+			void addSource(const seastar::sstring& protocol, const seastar::sstring& ipaddr, const seastar::sstring& key, const seastar::sstring& cert, const seastar::sstring& trusted, uint16_t port, const seastar::sstring& id = {}, size_t max_input_bytes = 64ull * 1024 * 1024, size_t max_connections = 1024, size_t rate_limit_bytes_per_second = 0, size_t rate_limit_burst_bytes = 0){
 				fmt::print("_source {}\n",_sources.size());
-				_sources.push_back(Source{id: id, protocol: protocol, ipaddr: ipaddr, key: key, cert: cert, trusted: trusted, port: port});
+				_sources.push_back(Source{id: id, protocol: protocol, ipaddr: ipaddr, key: key, cert: cert, trusted: trusted, port: port, max_input_bytes: max_input_bytes, max_connections: max_connections, rate_limit_bytes_per_second: rate_limit_bytes_per_second, rate_limit_burst_bytes: rate_limit_burst_bytes});
 				fmt::print("_source {}\n",_sources.size());
 			}
 
@@ -455,8 +459,17 @@ namespace RapidIngestor{
                                         id));
                         }
 		        			auto address = address_value(value, protocol == "otel" ? "grpc" : "tcp");
+                        auto max_input_bytes = value.value("max_input_bytes",
+                                64ull * 1024 * 1024);
+                        auto max_connections = value.value("max_connections",
+                                size_t(1024));
+                        auto rate_limit = value.value("rate_limit_bytes_per_second",
+                                size_t(0));
+                        auto rate_burst = value.value("rate_limit_burst_bytes",
+                                size_t(0));
                         _sources.addSource(protocol, address.first, key, cert, trusted,
-                                address.second, id);
+                                address.second, id, max_input_bytes, max_connections,
+                                rate_limit, rate_burst);
 		        			// Store the canonical runtime protocol in the graph. The
 		        			// user-facing aliases (fluent_forward, fluent, tcp, etc.)
 		        			// are normalized above.
@@ -636,8 +649,18 @@ namespace RapidIngestor{
 							port = port.substr(1, port.size() - 2);
 						}
 					}
-					fmt::print("Source protocol {} ip {} key {} cert {} trusted {} port {} path {}\n",protocol, ipaddr, key,cert,trusted,port,path);
-					_sources.addSource(protocol, ipaddr != "" ? ipaddr : path, key, cert, trusted, std::stoi(port));
+						auto max_input_bytes = it->value("max_input_bytes",
+							64ull * 1024 * 1024);
+						auto max_connections = it->value("max_connections",
+							size_t(1024));
+						auto rate_limit = it->value(
+							"rate_limit_bytes_per_second", size_t(0));
+						auto rate_burst = it->value(
+							"rate_limit_burst_bytes", size_t(0));
+						fmt::print("Source protocol {} ip {} key {} cert {} trusted {} port {} path {}\n",protocol, ipaddr, key,cert,trusted,port,path);
+						_sources.addSource(protocol, ipaddr != "" ? ipaddr : path, key,
+							cert, trusted, std::stoi(port), {},
+							max_input_bytes, max_connections, rate_limit, rate_burst);
 			                /*for (unsigned core = 0; core < smp::count; core++) {
                 		        	(void)loggingController<AppFlavor...>->invoke_on(core, &LoggingController<AppFlavor...>::setEventEnabled, *ev, enabled);
 	                		}*/

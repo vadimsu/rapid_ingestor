@@ -11,7 +11,9 @@ namespace RapidIngestor {
 seastar::future<> Listener::listen(seastar::sstring ip, uint16_t port,
 	std::vector<Sink> sinks, PipelineGraph graph,
 	seastar::sstring source_id, seastar::sstring protocol_type,
-	seastar::sstring key, seastar::sstring cert, seastar::sstring trusted) {
+	seastar::sstring key, seastar::sstring cert, seastar::sstring trusted,
+	size_t max_input_bytes, size_t max_connections,
+	size_t rate_limit_bytes_per_second, size_t rate_limit_burst_bytes) {
 	try {
 		_router = seastar::make_lw_shared<PipelineRouter>(
 			std::move(sinks), std::move(graph), std::move(source_id));
@@ -31,6 +33,8 @@ seastar::future<> Listener::listen(seastar::sstring ip, uint16_t port,
 			"with a non-standard exception\n", ip, port, protocol_type);
 		throw;
 	}
+	_admission = seastar::make_shared<InputAdmission>(
+		max_connections, rate_limit_bytes_per_second, rate_limit_burst_bytes);
 	bool secure = false;
 	if (port == 0) {
 		fmt::print("removing unix domain socket file {}\n", ip);
@@ -65,11 +69,16 @@ seastar::future<> Listener::listen(seastar::sstring ip, uint16_t port,
 	}
 	co_await seastar::do_until([this] {
 		return false;
-	}, [this, protocol_type, secure] {
+	}, [this, protocol_type, secure, max_input_bytes] {
 		return _afHelper->accept().then(
-			[this, protocol_type, secure] (auto ar) mutable {
+			[this, protocol_type, secure, max_input_bytes] (auto ar) mutable {
 				seastar::connected_socket fd = std::move(ar.connection);
 				seastar::socket_address addr = std::move(ar.remote_address);
+				if (!_admission->try_acquire()) {
+					fd.shutdown_input();
+					fd.shutdown_output();
+					return seastar::make_ready_future<>();
+				}
 				seastar::shared_ptr<IProtocol> protocol;
 				if (protocol_type == "forward") {
 					protocol = seastar::make_shared<ForwardProtocol>(addr);
@@ -78,7 +87,8 @@ seastar::future<> Listener::listen(seastar::sstring ip, uint16_t port,
 				}
 				fmt::print("Protocol type {}\n", protocol_type);
 				auto conn = seastar::make_lw_shared<Connection>(
-					std::move(fd), addr, protocol_type == "otel", secure);
+					std::move(fd), addr, protocol_type == "otel", secure,
+					_admission ? max_input_bytes : 0, _admission);
 				if (_router) {
 					auto router = _router;
 					protocol->setSink(
@@ -108,6 +118,7 @@ seastar::future<> Listener::listen(seastar::sstring ip, uint16_t port,
 									return seastar::make_ready_future<>();
 								});
 						});
+				return seastar::make_ready_future<>();
 			});
 	});
 }
