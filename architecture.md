@@ -149,6 +149,11 @@ Current status / not yet implemented:
 - The Forward and OTLP traffic generators support `--tls-ca` for server
   verification and optional `--tls-cert`/`--tls-key` client credentials for
   mutual TLS. Plaintext remains the default.
+- ClickHouse native TLS is enabled per sink with `tls: true`; use the secure
+  native port (normally `9440`). `tls_ca` configures the trusted CA, while
+  `tls_cert` and `tls_key` optionally provide client credentials for mutual
+  TLS and must be supplied together. `tls_server_name` controls hostname
+  verification and defaults to the configured ClickHouse host.
 - Data manipulation plugins: none yet
 
 Testing and benchmarking:

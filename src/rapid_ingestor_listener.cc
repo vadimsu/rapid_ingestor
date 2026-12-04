@@ -22,9 +22,13 @@ seastar::future<> Listener::listen(seastar::sstring ip, uint16_t port,
 	}
 	try {
 		co_await _router->start();
+	} catch (const std::exception& e) {
+		fmt::print(stderr, "pipeline sink startup failed for {}:{} ({}): {}\n",
+			ip, port, protocol_type, e.what());
+		throw;
 	} catch (...) {
-		fmt::print(stderr, "pipeline sink startup failed for {}:{} ({})\n",
-			ip, port, protocol_type);
+		fmt::print(stderr, "pipeline sink startup failed for {}:{} ({}) "
+			"with a non-standard exception\n", ip, port, protocol_type);
 		throw;
 	}
 	bool secure = false;

@@ -179,6 +179,11 @@ namespace RapidIngestor{
 		seastar::sstring dbname = "default";
 		seastar::sstring username = "default";
 		seastar::sstring password;
+		bool tls = false;
+		seastar::sstring tls_ca;
+		seastar::sstring tls_cert;
+		seastar::sstring tls_key;
+		seastar::sstring tls_server_name;
 		size_t max_batch_bytes = 10ull * 1024 * 1024;
 		size_t backpressure_pause_bytes = 8ull * 1024 * 1024;
 		size_t backpressure_resume_bytes = 4ull * 1024 * 1024;
@@ -486,6 +491,13 @@ namespace RapidIngestor{
 		        		sink.username = string_value(value, "username",
 		        			string_value(value, "user", sink.username));
 		        		sink.password = string_value(value, "password", sink.password);
+                                sink.tls = value.value("tls", sink.tls);
+                                sink.tls_ca = string_value(value, "tls_ca",
+                                        string_value(value, "ca", sink.tls_ca));
+                                sink.tls_cert = string_value(value, "tls_cert", sink.tls_cert);
+                                sink.tls_key = string_value(value, "tls_key", sink.tls_key);
+                                sink.tls_server_name = string_value(
+                                        value, "tls_server_name", sink.tls_server_name);
 		        		sink.max_batch_bytes = value.value("max_batch_bytes", sink.max_batch_bytes);
 		        		sink.backpressure_pause_bytes =
 		        			value.value("backpressure_pause_bytes", sink.backpressure_pause_bytes);
@@ -698,6 +710,31 @@ namespace RapidIngestor{
 					if (password_it != it->end()){
 						std::string password = to_string(*password_it);
 						sink.password = password.substr(1, password.size() - 2);
+					}
+					auto tls_it = it->find("tls");
+					if (tls_it != it->end()){
+						sink.tls = tls_it->get<bool>();
+					}
+					auto tls_ca_it = it->find("tls_ca");
+					if (tls_ca_it != it->end()){
+						std::string tls_ca = to_string(*tls_ca_it);
+						sink.tls_ca = tls_ca.substr(1, tls_ca.size() - 2);
+					}
+					auto tls_cert_it = it->find("tls_cert");
+					if (tls_cert_it != it->end()){
+						std::string tls_cert = to_string(*tls_cert_it);
+						sink.tls_cert = tls_cert.substr(1, tls_cert.size() - 2);
+					}
+					auto tls_key_it = it->find("tls_key");
+					if (tls_key_it != it->end()){
+						std::string tls_key = to_string(*tls_key_it);
+						sink.tls_key = tls_key.substr(1, tls_key.size() - 2);
+					}
+					auto tls_server_name_it = it->find("tls_server_name");
+					if (tls_server_name_it != it->end()){
+						std::string tls_server_name = to_string(*tls_server_name_it);
+						sink.tls_server_name =
+							tls_server_name.substr(1, tls_server_name.size() - 2);
 					}
 					auto max_batch_bytes_it = it->find("max_batch_bytes");
 					if (max_batch_bytes_it != it->end()){

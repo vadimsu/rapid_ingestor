@@ -166,6 +166,11 @@ ClickHouseSink::ClickHouseSink(const Sink& config)
 		, _dbname(config.dbname)
 		, _username(config.username)
 		, _password(config.password)
+		, _tls(config.tls)
+		, _tlsCa(config.tls_ca)
+		, _tlsCert(config.tls_cert)
+		, _tlsKey(config.tls_key)
+		, _tlsServerName(config.tls_server_name)
 		, _maxBatchBytes(config.max_batch_bytes)
 		, _backpressurePauseBytes(config.backpressure_pause_bytes)
 		, _backpressureResumeBytes(config.backpressure_resume_bytes)
@@ -198,7 +203,9 @@ ClickHouseSink::ClickHouseSink(const Sink& config)
 // Connects, creates the landing table if needed, and adds the per-mode
 // materialized projection. Must complete before add() is used.
 seastar::future<> ClickHouseSink::start() {
-	_conn = co_await ClickHouseNative::ClickHouseNativeConnection::connect(_host, _port, _dbname, _username, _password);
+	_conn = co_await ClickHouseNative::ClickHouseNativeConnection::connect(
+		_host, _port, _dbname, _username, _password, _tls, _tlsCa, _tlsCert,
+		_tlsKey, _tlsServerName);
 	fmt::print("Clickhouse connection established\n");
 
 	if (!_columns.empty()) {

@@ -136,6 +136,11 @@ std::string write_tls_config() {
 	config["sinks"]["sink"]["type"] = "clickhouse";
 	config["sinks"]["sink"]["inputs"] = {"source"};
 	config["sinks"]["sink"]["table"] = "events";
+	config["sinks"]["sink"]["tls"] = true;
+	config["sinks"]["sink"]["tls_ca"] = "/tmp/clickhouse-ca.crt";
+	config["sinks"]["sink"]["tls_cert"] = "/tmp/clickhouse-client.crt";
+	config["sinks"]["sink"]["tls_key"] = "/tmp/clickhouse-client.key";
+	config["sinks"]["sink"]["tls_server_name"] = "clickhouse.example";
 	std::ofstream output(path);
 	if (!output) {
 		throw std::runtime_error("failed to create TLS configuration");
@@ -160,6 +165,15 @@ seastar::future<> read_tls_config(const std::string& path) {
 				source.trusted != "/tmp/ca.crt") {
 				return seastar::make_exception_future<>(
 					std::runtime_error("TLS source configuration was not preserved"));
+			}
+			const auto& sink = config->getSinks()[0];
+			if (!sink.tls ||
+				sink.tls_ca != "/tmp/clickhouse-ca.crt" ||
+				sink.tls_cert != "/tmp/clickhouse-client.crt" ||
+				sink.tls_key != "/tmp/clickhouse-client.key" ||
+				sink.tls_server_name != "clickhouse.example") {
+				return seastar::make_exception_future<>(
+					std::runtime_error("ClickHouse TLS configuration was not preserved"));
 			}
 			return seastar::make_ready_future<>();
 		});

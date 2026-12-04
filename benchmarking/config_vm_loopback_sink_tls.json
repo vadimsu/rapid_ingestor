@@ -1,0 +1,117 @@
+{
+	"sources":{
+		"otel_in":{
+			"type":"opentelemetry",
+			"grpc":{ "address": "127.0.0.1:8888"}
+		},
+		"fluent_forward_in":{
+			"type":"fluent_forward",
+			"tcp":{ "address": "127.0.0.1:24224"}
+		},
+		"otel_tls_in":{
+			"type":"opentelemetry",
+			"payload_protocol":"otel",
+			"transport":"tls",
+			"grpc":{ "address": "127.0.0.1:8889"},
+			"certificate":"mtls_server.crt",
+			"key":"mtls_server.key",
+			"trusted":"mtls_ca.crt"
+		},
+		"fluent_forward_tls_in":{
+			"type":"fluent_forward",
+			"payload_protocol":"forward",
+			"transport":"tls",
+			"tcp":{ "address": "127.0.0.1:24225"},
+			"certificate":"mtls_server.crt",
+			"key":"mtls_server.key",
+			"trusted":"mtls_ca.crt"
+		}
+	},
+	"transforms": {
+                "status_router": {
+                        "type": "route",
+                        "inputs": ["fluent_forward_in", "fluent_forward_tls_in"],
+                        "routes": {
+                                "errors": {
+                                        "field": "status",
+                                        "equals": "error"
+                                },
+                                "ok": {
+                                        "field": "status",
+                                        "equals": "ok"
+                                }
+                        }
+                }
+        },
+	"sinks":{
+		"clickhouse_otel_tls":{
+			"type":"clickhouse",
+			"inputs":["otel_tls_in"],
+			"database_table":"events",
+			"mode":"raw_text",
+			"host":"127.0.0.1",
+			"port":9440,
+			"tls":true,
+			"tls_key":"mtls_client.key",
+			"tls_cert":"mtls_client.crt",
+			"ca":"mtls_ca.crt",
+			"tls_server_name":"127.0.0.1",
+			"dbname":"events",
+			"username":"default",
+			"password":"default",
+			"max_rows_per_insert":10000,
+			"max_batch_rows":1000000,
+			"max_batch_bytes":10485760,
+			"backpressure_pause_rows":1000000,
+			"backpressure_resume_rows":400000,
+			"backpressure_pause_bytes":209715200,
+			"backpressure_resume_bytes":104857600
+		},
+		"clickhouse_fluent_ok_tls":{
+			"type":"clickhouse",
+			"inputs":["status_router.ok"],
+			"database_table":"events_ok",
+			"mode":"raw_text",
+			"host":"127.0.0.1",
+			"port":9440,
+			"tls":true,
+			"tls_key":"mtls_client.key",
+			"tls_cert":"mtls_client.crt",
+			"ca":"mtls_ca.crt",
+			"tls_server_name":"127.0.0.1",
+			"dbname":"events",
+			"username":"default",
+			"password":"default",
+			"max_rows_per_insert":10000,
+			"max_batch_rows":1000000,
+			"max_batch_bytes":10485760,
+			"backpressure_pause_rows":1000000,
+			"backpressure_resume_rows":400000,
+			"backpressure_pause_bytes":209715200,
+			"backpressure_resume_bytes":104857600
+		},
+		"clickhouse_fluent_errors_tls":{
+			"type":"clickhouse",
+			"inputs":["status_router.errors"],
+			"database_table":"events_errors",
+			"mode":"raw_text",
+			"host":"127.0.0.1",
+			"port":9440,
+			"tls":true,
+			"tls_key":"mtls_client.key",
+			"tls_cert":"mtls_client.crt",
+			"ca":"mtls_ca.crt",
+			"tls_server_name":"127.0.0.1",
+			"dbname":"events",
+			"username":"default",
+			"password":"default",
+			"max_rows_per_insert":10000,
+			"max_batch_rows":1000000,
+			"max_batch_bytes":10485760,
+			"backpressure_pause_rows":1000000,
+			"backpressure_resume_rows":400000,
+			"backpressure_pause_bytes":209715200,
+			"backpressure_resume_bytes":104857600
+		}
+	}
+}

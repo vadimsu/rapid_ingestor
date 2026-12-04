@@ -8,7 +8,6 @@ ulimit -n 65535
     --signal traces \
     --connections 1 \
     --batches 0 \
-    --tls-server-name 127.0.0.1 \
     --trusted ../benchmarking/mtls_ca.crt \
     --certificate ../benchmarking/mtls_client.crt \
     --key ../benchmarking/mtls_client.key \

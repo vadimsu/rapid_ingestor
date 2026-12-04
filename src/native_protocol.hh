@@ -31,6 +31,7 @@
 #include <seastar/core/temporary_buffer.hh>
 #include <seastar/net/api.hh>
 #include <seastar/net/socket_defs.hh>
+#include <seastar/net/tls.hh>
 
 #include <array>
 #include <cstdint>
@@ -289,11 +290,39 @@ class ClickHouseNativeConnection : public seastar::enable_lw_shared_from_this<Cl
 public:
 	static seastar::future<seastar::lw_shared_ptr<ClickHouseNativeConnection>> connect(
 			seastar::sstring host, seastar::sstring port, seastar::sstring dbname,
-			seastar::sstring username, seastar::sstring password) {
+			seastar::sstring username, seastar::sstring password,
+			bool tls = false, seastar::sstring tls_ca = {},
+			seastar::sstring tls_cert = {}, seastar::sstring tls_key = {},
+			seastar::sstring tls_server_name = {}) {
 		auto addr = seastar::socket_address(seastar::ipv4_addr(
 				std::string(host.c_str(), host.size()), static_cast<uint16_t>(atoi(port.c_str()))));
-		auto fd = co_await seastar::connect(addr);
-		fd.set_nodelay(true);
+		seastar::connected_socket fd;
+		if (!tls) {
+			fd = co_await seastar::connect(addr);
+			fd.set_nodelay(true);
+		} else {
+			if (tls_cert.empty() != tls_key.empty()) {
+				throw std::invalid_argument(
+					"ClickHouse TLS certificate and key must be provided together");
+			}
+			auto credentials = seastar::make_shared<
+				seastar::tls::certificate_credentials>();
+			if (tls_ca.empty()) {
+				co_await credentials->set_system_trust();
+			} else {
+				co_await credentials->set_x509_trust_file(
+					tls_ca, seastar::tls::x509_crt_format::PEM);
+			}
+			if (!tls_cert.empty()) {
+				co_await credentials->set_x509_key_file(
+					tls_cert, tls_key, seastar::tls::x509_crt_format::PEM);
+			}
+			if (tls_server_name.empty()) {
+				tls_server_name = host;
+			}
+			fd = co_await seastar::tls::connect(
+				credentials, addr, std::move(tls_server_name));
+		}
 		auto conn = seastar::make_lw_shared<ClickHouseNativeConnection>(std::move(fd));
 		co_await conn->handshake(dbname, username, password);
 		co_return conn;
