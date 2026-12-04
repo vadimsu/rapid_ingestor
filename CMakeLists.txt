@@ -123,3 +123,17 @@ target_compile_definitions(admission_control_test PRIVATE
 target_link_libraries(admission_control_test PRIVATE Seastar::seastar)
 add_test(NAME admission_control_test
         COMMAND admission_control_test)
+
+add_executable(message_parser_regression_test
+        tests/message_parser_regression_test.cc)
+target_include_directories(message_parser_regression_test PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/seastar/include)
+target_compile_definitions(message_parser_regression_test PRIVATE
+        SEASTAR_SSTRING SEASTAR_HEAPPROF
+        SEASTAR_SCHEDULING_GROUPS_COUNT=16)
+target_link_libraries(message_parser_regression_test PRIVATE
+        ZLIB::ZLIB
+        Seastar::seastar)
+add_test(NAME message_parser_regression_test
+        COMMAND message_parser_regression_test)

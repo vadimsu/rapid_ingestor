@@ -548,6 +548,17 @@ public:
     }
 
     int process_incoming_packet() {
+        try {
+            return process_incoming_packet_impl();
+        } catch (const std::exception&) {
+            // Malformed MessagePack must terminate this connection, not
+            // escape into the protocol/event loop.
+            return -1;
+        }
+    }
+
+private:
+    int process_incoming_packet_impl() {
         // Guard: cap how much unparsed backlog a single connection may hold,
         // regardless of what any declared length claims (protects against
         // slow/adversarial clients that never complete a message).
@@ -580,6 +591,7 @@ public:
         } else if (ret == -1) {
             return 1;
         }
+
 //        fmt::print("tag len {}\n", tag_len);
 //        for (auto i = 0; i < (int)tag_len; i++) fmt::print("{}\n", tag.data()[i]);
 
@@ -641,6 +653,7 @@ public:
         return 0;
     }
 
+public:
     PacketCursorFull _cursor;
 
 private:
