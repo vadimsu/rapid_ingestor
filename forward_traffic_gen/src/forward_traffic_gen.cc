@@ -169,12 +169,18 @@ int main(int argc, char** argv) {
         ("batches", bpo::value<uint64_t>()->default_value(0), "batches per connection, 0 = unlimited")
         ("duration", bpo::value<uint32_t>()->default_value(0), "seconds to run, 0 = unlimited")
         ("rate", bpo::value<uint32_t>()->default_value(0), "max batches/sec per connection, 0 = unlimited")
-        ("tls-ca,trusted", bpo::value<seastar::sstring>()->default_value({}),
+        ("tls-ca", bpo::value<seastar::sstring>()->default_value({}),
             "PEM CA file for TLS server verification")
-        ("tls-cert,certificate", bpo::value<seastar::sstring>()->default_value({}),
+        ("trusted", bpo::value<seastar::sstring>()->default_value({}),
+            "alias for --tls-ca")
+        ("tls-cert", bpo::value<seastar::sstring>()->default_value({}),
             "PEM client certificate for mutual TLS")
-        ("tls-key,key", bpo::value<seastar::sstring>()->default_value({}),
+        ("certificate", bpo::value<seastar::sstring>()->default_value({}),
+            "alias for --tls-cert")
+        ("tls-key", bpo::value<seastar::sstring>()->default_value({}),
             "PEM client private key for mutual TLS")
+        ("key", bpo::value<seastar::sstring>()->default_value({}),
+            "alias for --tls-key")
         ("tls-server-name", bpo::value<seastar::sstring>()->default_value("localhost"),
             "TLS server name used for certificate verification");
 
@@ -195,6 +201,9 @@ int main(int argc, char** argv) {
         auto tls_ca = cfg["tls-ca"].as<seastar::sstring>();
         auto tls_cert = cfg["tls-cert"].as<seastar::sstring>();
         auto tls_key = cfg["tls-key"].as<seastar::sstring>();
+        if (tls_ca.empty()) tls_ca = cfg["trusted"].as<seastar::sstring>();
+        if (tls_cert.empty()) tls_cert = cfg["certificate"].as<seastar::sstring>();
+        if (tls_key.empty()) tls_key = cfg["key"].as<seastar::sstring>();
         auto tls_server_name = cfg["tls-server-name"].as<seastar::sstring>();
         seastar::shared_ptr<seastar::tls::certificate_credentials> tls_credentials;
         if (!tls_ca.empty() || !tls_cert.empty() || !tls_key.empty()) {
