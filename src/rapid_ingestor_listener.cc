@@ -27,6 +27,7 @@ seastar::future<> Listener::listen(seastar::sstring ip, uint16_t port,
 			ip, port, protocol_type);
 		throw;
 	}
+	bool secure = false;
 	if (port == 0) {
 		fmt::print("removing unix domain socket file {}\n", ip);
 		seastar::remove_file(fmt::format("{}", ip));
@@ -49,6 +50,7 @@ seastar::future<> Listener::listen(seastar::sstring ip, uint16_t port,
 					seastar::tls::client_auth::REQUIRE);
 			}
 		}
+		secure = static_cast<bool>(credentials);
 		if (credentials) {
 			_afHelper = seastar::make_shared<RapidIngestor::TlsAfHelper>(
 				ip, port, std::move(credentials));
@@ -59,9 +61,9 @@ seastar::future<> Listener::listen(seastar::sstring ip, uint16_t port,
 	}
 	co_await seastar::do_until([this] {
 		return false;
-	}, [this, protocol_type] {
+	}, [this, protocol_type, secure] {
 		return _afHelper->accept().then(
-			[this, protocol_type] (auto ar) mutable {
+			[this, protocol_type, secure] (auto ar) mutable {
 				seastar::connected_socket fd = std::move(ar.connection);
 				seastar::socket_address addr = std::move(ar.remote_address);
 				seastar::shared_ptr<IProtocol> protocol;
@@ -72,7 +74,7 @@ seastar::future<> Listener::listen(seastar::sstring ip, uint16_t port,
 				}
 				fmt::print("Protocol type {}\n", protocol_type);
 				auto conn = seastar::make_lw_shared<Connection>(
-					std::move(fd), addr, protocol_type == "otel");
+					std::move(fd), addr, protocol_type == "otel", secure);
 				if (_router) {
 					auto router = _router;
 					protocol->setSink(
@@ -88,7 +90,20 @@ seastar::future<> Listener::listen(seastar::sstring ip, uint16_t port,
 					[this] (RapidIngestorStats stats) {
 						_stats += stats;
 						return seastar::make_ready_future<>();
-					});
+					}).handle_exception(
+						[this, protocol, addr](std::exception_ptr) {
+							fmt::print(stderr,
+							"protocol failed for {} after connection acceptance\n",
+							addr);
+							return protocol->stop().handle_exception(
+								[this, protocol](std::exception_ptr) {
+									_protocols.erase(protocol->getAddress());
+									return seastar::make_ready_future<>();
+								}).then([this, protocol] {
+									_protocols.erase(protocol->getAddress());
+									return seastar::make_ready_future<>();
+								});
+						});
 			});
 	});
 }

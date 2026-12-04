@@ -15,13 +15,18 @@ namespace RapidIngestor{
 
 	class Connection : public seastar::enable_lw_shared_from_this<Connection> {
 		public:
-			Connection(seastar::connected_socket fd, seastar::socket_address addr, bool low_latency = false): _fd(std::move(fd)), _addr(addr), _in(_fd.input([]{
+			Connection(seastar::connected_socket fd, seastar::socket_address addr,
+				bool low_latency = false, bool secure = false)
+				: _fd(std::move(fd)), _addr(addr), _in(_fd.input([]{
 																	seastar::connected_socket_input_stream_config csisc;
 																	csisc.buffer_size     = 128 * 1024;
 																	csisc.min_buffer_size = 128 * 1024;
 																	csisc.max_buffer_size = 128 * 1024;
 																	return csisc;
 																	}())), _out(_fd.output()) {
+				if (secure) {
+					return;
+				}
 //				int size = 1024*1024*100;
 //				int size = 65535;
 //				_fd.set_sockopt(SOL_SOCKET, SO_RCVBUF, (const void*) &size, sizeof(size));

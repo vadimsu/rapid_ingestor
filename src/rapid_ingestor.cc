@@ -27,7 +27,6 @@ int main(int argc, char **argv){
                         ("config", bpo::value<seastar::sstring>()->default_value({}), "path to config file");
         return app.run_deprecated(argc, argv, [&app]{
                 auto& args = app.configuration();
-                //GdnsFileSync::filesyncapp = new distributed<GdnsFileSync::gdnsfilesync_app>();
 			seastar::lw_shared_ptr<RapidIngestor::Config> config = seastar::make_lw_shared<RapidIngestor::Config>(args["config"].as<seastar::sstring>());
 		seastar::engine().at_exit([] {
 			fmt::print("at_exist\n");
@@ -43,7 +42,13 @@ int main(int argc, char **argv){
 					const seastar::sstring source_id = src->id.empty()
 						? seastar::sstring(fmt::format("source_{}", source_index)) : src->id;
 					++source_index;
-					fmt::print("created listener {} {}\n",src->ipaddr,src->port);
+					fmt::print(
+						"created listener {}:{} protocol={} tls={} certificate={} key={} trusted={}\n",
+						src->ipaddr, src->port, src->protocol,
+						!src->cert.empty() || !src->key.empty() || !src->trusted.empty(),
+						src->cert.empty() ? "<none>" : src->cert,
+						src->key.empty() ? "<none>" : src->key,
+						src->trusted.empty() ? "<none>" : src->trusted);
 					auto listener = new seastar::sharded<RapidIngestor::Listener>();
 					listeners.push_back(listener);
 					statsTimers.push_back(seastar::timer<>());
@@ -59,12 +64,25 @@ int main(int argc, char **argv){
 					auto fut = listener->start().then([source=*src, source_id, config, listener] {
 						const auto& sinks = config->getSinks();
 						std::vector<RapidIngestor::Sink> sink_configs(sinks.begin(), sinks.end());
-						return listener->invoke_on_all(&RapidIngestor::Listener::listen,
-							source.ipaddr, source.port, std::move(sink_configs),
-							config->getPipeline(), source_id, source.protocol,
-							source.key, source.cert, source.trusted).handle_exception([](std::exception_ptr ep){
-							fmt::print("{} {} {}\n",__FILE__,__LINE__,ep);
-							return seastar::make_ready_future<>();
+						auto pipeline = config->getPipeline();
+						return listener->invoke_on_all(
+							[sink_configs = std::move(sink_configs),
+							 pipeline = std::move(pipeline), source, source_id]
+							(RapidIngestor::Listener& local_listener) mutable {
+							return local_listener.listen(
+								source.ipaddr, source.port, sink_configs, pipeline,
+								source_id, source.protocol, source.key,
+								source.cert, source.trusted);
+							}).handle_exception(
+							[source](std::exception_ptr ep) {
+							fmt::print(stderr,
+								"listener startup failed for {}:{} protocol={} "
+								"certificate={} key={} trusted={}\n",
+								source.ipaddr, source.port, source.protocol,
+								source.cert.empty() ? "<none>" : source.cert,
+								source.key.empty() ? "<none>" : source.key,
+								source.trusted.empty() ? "<none>" : source.trusted);
+							return seastar::make_exception_future<>(ep);
 						});
 					});
 					futs.push_back(std::move(fut));
