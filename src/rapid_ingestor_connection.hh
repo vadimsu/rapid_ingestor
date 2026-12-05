@@ -97,7 +97,7 @@ private:
 		public:
 			Connection(seastar::connected_socket fd, seastar::socket_address addr,
 				bool low_latency = false, bool secure = false,
-				size_t max_input_bytes = 64ull * 1024 * 1024,
+				size_t max_input_bytes = 0,
 				seastar::shared_ptr<InputAdmission> admission = {})
 				: _fd(std::move(fd)), _addr(addr), _input_limit(max_input_bytes),
 				  _admission(std::move(admission)), _in(_fd.input([]{

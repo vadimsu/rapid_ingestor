@@ -125,7 +125,7 @@ namespace RapidIngestor{
 		seastar::sstring cert;
 		seastar::sstring trusted;
 		uint16_t port;
-		size_t max_input_bytes = 64ull * 1024 * 1024;
+		size_t max_input_bytes = 0;
 		size_t max_connections = 1024;
 		size_t rate_limit_bytes_per_second = 0;
 		size_t rate_limit_burst_bytes = 0;
@@ -137,7 +137,7 @@ namespace RapidIngestor{
 
 			Sources(){fmt::print("_source {}\n",_sources.size());}
 			~Sources(){fmt::print("{} {}\n",__func__,__LINE__);}
-			void addSource(const seastar::sstring& protocol, const seastar::sstring& ipaddr, const seastar::sstring& key, const seastar::sstring& cert, const seastar::sstring& trusted, uint16_t port, const seastar::sstring& id = {}, size_t max_input_bytes = 64ull * 1024 * 1024, size_t max_connections = 1024, size_t rate_limit_bytes_per_second = 0, size_t rate_limit_burst_bytes = 0){
+			void addSource(const seastar::sstring& protocol, const seastar::sstring& ipaddr, const seastar::sstring& key, const seastar::sstring& cert, const seastar::sstring& trusted, uint16_t port, const seastar::sstring& id = {}, size_t max_input_bytes = 0, size_t max_connections = 1024, size_t rate_limit_bytes_per_second = 0, size_t rate_limit_burst_bytes = 0){
 				fmt::print("_source {}\n",_sources.size());
 				_sources.push_back(Source{id: id, protocol: protocol, ipaddr: ipaddr, key: key, cert: cert, trusted: trusted, port: port, max_input_bytes: max_input_bytes, max_connections: max_connections, rate_limit_bytes_per_second: rate_limit_bytes_per_second, rate_limit_burst_bytes: rate_limit_burst_bytes});
 				fmt::print("_source {}\n",_sources.size());
@@ -460,7 +460,7 @@ namespace RapidIngestor{
                         }
 		        			auto address = address_value(value, protocol == "otel" ? "grpc" : "tcp");
                         auto max_input_bytes = value.value("max_input_bytes",
-                                64ull * 1024 * 1024);
+                                size_t(0));
                         auto max_connections = value.value("max_connections",
                                 size_t(1024));
                         auto rate_limit = value.value("rate_limit_bytes_per_second",
@@ -650,7 +650,7 @@ namespace RapidIngestor{
 						}
 					}
 						auto max_input_bytes = it->value("max_input_bytes",
-							64ull * 1024 * 1024);
+							size_t(0));
 						auto max_connections = it->value("max_connections",
 							size_t(1024));
 						auto rate_limit = it->value(

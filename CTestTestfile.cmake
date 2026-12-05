@@ -12,3 +12,7 @@ add_test([=[config_pipeline_test]=] "/home/vsuraev/rapid_ingestor/config_pipelin
 set_tests_properties([=[config_pipeline_test]=] PROPERTIES  _BACKTRACE_TRIPLES "/home/vsuraev/rapid_ingestor/CMakeLists.txt;100;add_test;/home/vsuraev/rapid_ingestor/CMakeLists.txt;0;")
 add_test([=[record_ownership_test]=] "/home/vsuraev/rapid_ingestor/record_ownership_test")
 set_tests_properties([=[record_ownership_test]=] PROPERTIES  _BACKTRACE_TRIPLES "/home/vsuraev/rapid_ingestor/CMakeLists.txt;112;add_test;/home/vsuraev/rapid_ingestor/CMakeLists.txt;0;")
+add_test([=[admission_control_test]=] "/home/vsuraev/rapid_ingestor/admission_control_test")
+set_tests_properties([=[admission_control_test]=] PROPERTIES  _BACKTRACE_TRIPLES "/home/vsuraev/rapid_ingestor/CMakeLists.txt;124;add_test;/home/vsuraev/rapid_ingestor/CMakeLists.txt;0;")
+add_test([=[message_parser_regression_test]=] "/home/vsuraev/rapid_ingestor/message_parser_regression_test")
+set_tests_properties([=[message_parser_regression_test]=] PROPERTIES  _BACKTRACE_TRIPLES "/home/vsuraev/rapid_ingestor/CMakeLists.txt;138;add_test;/home/vsuraev/rapid_ingestor/CMakeLists.txt;0;")

@@ -4,7 +4,7 @@
 			"protocol":"TCP",
 			"port":"24224",
 			"ip":"127.0.0.1",
-			"max_input_bytes":67108864,
+			"max_input_bytes":0,
 			"max_connections":1024,
 			"rate_limit_bytes_per_second":104857600,
 			"rate_limit_burst_bytes":16777216

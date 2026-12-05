@@ -32,7 +32,7 @@ namespace RapidIngestor{
 				std::vector<Sink> sinks, PipelineGraph graph,
 				seastar::sstring source_id, seastar::sstring protocol_type,
 				seastar::sstring key, seastar::sstring cert,
-				seastar::sstring trusted, size_t max_input_bytes = 64ull * 1024 * 1024,
+				seastar::sstring trusted, size_t max_input_bytes = 0,
 				size_t max_connections = 1024,
 				size_t rate_limit_bytes_per_second = 0,
 				size_t rate_limit_burst_bytes = 0);

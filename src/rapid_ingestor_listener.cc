@@ -105,10 +105,18 @@ seastar::future<> Listener::listen(seastar::sstring ip, uint16_t port,
 						_stats += stats;
 						return seastar::make_ready_future<>();
 					}).handle_exception(
-						[this, protocol, addr](std::exception_ptr) {
-							fmt::print(stderr,
-							"protocol failed for {} after connection acceptance\n",
-							addr);
+						[this, protocol, addr](std::exception_ptr ep) {
+							try {
+								std::rethrow_exception(ep);
+							} catch (const std::exception& e) {
+								fmt::print(stderr,
+									"protocol failed for {} after connection "
+									"acceptance: {}\n", addr, e.what());
+							} catch (...) {
+								fmt::print(stderr,
+									"protocol failed for {} after connection "
+									"acceptance: non-standard exception\n", addr);
+							}
 							return protocol->stop().handle_exception(
 								[this, protocol](std::exception_ptr) {
 									_protocols.erase(protocol->getAddress());

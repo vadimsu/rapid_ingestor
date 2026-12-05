@@ -156,7 +156,8 @@ Current status / not yet implemented:
   verification and defaults to the configured ClickHouse host.
 - Source admission controls are configurable per source:
   - `max_input_bytes` caps total bytes accepted on one connection (`0` disables
-    the cap; default `64 MiB`).
+    the cap; default `0`). Long-lived streams should normally leave this
+    lifetime quota disabled and rely on the protocol-specific parser limits.
   - `max_connections` caps active connections on each shard (`0` disables the
     cap; default `1024`); excess connections are closed immediately.
   - `rate_limit_bytes_per_second` enables a per-shard token-bucket input limit;
