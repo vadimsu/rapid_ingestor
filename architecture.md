@@ -154,6 +154,19 @@ Current status / not yet implemented:
   `tls_cert` and `tls_key` optionally provide client credentials for mutual
   TLS and must be supplied together. `tls_server_name` controls hostname
   verification and defaults to the configured ClickHouse host.
+- ClickHouse credentials may be injected without putting secret values in the
+  configuration file:
+  - `username_env` / `password_env` read the named process environment variables.
+  - `username_file` / `password_file` read a mounted secret file and remove
+    trailing newline characters.
+  - Environment and file sources are mutually exclusive for each credential;
+    missing variables and unreadable files fail configuration startup.
+- Credential-injection examples are provided in
+  `benchmarking/config_credentials_env.json` and
+  `benchmarking/config_credentials_file.json`. The generic launchers
+  `benchmarking/run_vm.sh` and `benchmarking/run_bare_metal.sh` accept the
+  configuration file as their first argument, followed by additional Seastar
+  options. `CPUS` can override their default CPU range.
 - Source admission controls are configurable per source:
   - `max_input_bytes` caps total bytes accepted on one connection (`0` disables
     the cap; default `0`). Long-lived streams should normally leave this

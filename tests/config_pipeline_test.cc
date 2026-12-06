@@ -141,6 +141,15 @@ std::string write_tls_config() {
 	config["sinks"]["sink"]["tls_cert"] = "/tmp/clickhouse-client.crt";
 	config["sinks"]["sink"]["tls_key"] = "/tmp/clickhouse-client.key";
 	config["sinks"]["sink"]["tls_server_name"] = "clickhouse.example";
+	config["sinks"]["sink"]["username_file"] =
+		"/tmp/rapid_ingestor_test_clickhouse_username";
+	config["sinks"]["sink"]["password_env"] =
+		"RAPID_INGESTOR_TEST_CLICKHOUSE_PASSWORD";
+	{
+		std::ofstream credentials(
+			"/tmp/rapid_ingestor_test_clickhouse_username");
+		credentials << "file-user\n";
+	}
 	std::ofstream output(path);
 	if (!output) {
 		throw std::runtime_error("failed to create TLS configuration");
@@ -175,6 +184,11 @@ seastar::future<> read_tls_config(const std::string& path) {
 				return seastar::make_exception_future<>(
 					std::runtime_error("ClickHouse TLS configuration was not preserved"));
 			}
+			if (sink.username != "file-user" || sink.password != "env-password") {
+				return seastar::make_exception_future<>(
+					std::runtime_error("ClickHouse credential injection was not preserved"));
+			}
+			std::remove("/tmp/rapid_ingestor_test_clickhouse_username");
 			return seastar::make_ready_future<>();
 		});
 }
@@ -184,6 +198,8 @@ seastar::future<> read_tls_config(const std::string& path) {
 int main(int argc, char** argv) {
 	seastar::app_template app;
 	return app.run(argc, argv, [] {
+		::setenv("RAPID_INGESTOR_TEST_CLICKHOUSE_PASSWORD",
+			"env-password", 1);
 		auto string_path = write_config("string", "\"ok\"");
 		auto integer_path = write_config("integer", "42");
 		auto boolean_path = write_config("boolean", "true");

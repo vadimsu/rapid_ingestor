@@ -4,6 +4,8 @@
 #include <cctype>
 #include <cstdint>
 #include <exception>
+#include <cstdlib>
+#include <fstream>
 #include <functional>
 #include <numeric>
 #include <stdexcept>
@@ -277,6 +279,53 @@ namespace RapidIngestor{
 		        		return it->get<std::string>();
 		        	}
 
+                static std::string credential_value(
+                        const nlohmann::json& object,
+                        const char* env_key, const char* file_key,
+                        std::string direct) {
+                        auto env = string_value(object, env_key);
+                        auto file = string_value(object, file_key);
+                        if (!env.empty() && !file.empty()) {
+                                throw std::invalid_argument(fmt::format(
+                                        "credential fields '{}' and '{}' are mutually exclusive",
+                                        env_key, file_key));
+                        }
+                        if (!env.empty()) {
+                                const char* value = std::getenv(env.c_str());
+                                if (!value) {
+                                        throw std::invalid_argument(fmt::format(
+                                                "credential environment variable '{}' is not set",
+                                                env));
+                                }
+                                return value;
+                        }
+                        if (!file.empty()) {
+                                std::ifstream input(file);
+                                if (!input) {
+                                        throw std::invalid_argument(fmt::format(
+                                                "credential file '{}' cannot be opened", file));
+                                }
+                                std::string value((std::istreambuf_iterator<char>(input)),
+                                        std::istreambuf_iterator<char>());
+                                while (!value.empty() &&
+                                        (value.back() == '\n' || value.back() == '\r')) {
+                                        value.pop_back();
+                                }
+                                return value;
+                        }
+                        return direct;
+                }
+
+                static void resolve_credentials(
+                        const nlohmann::json& object, Sink& sink) {
+                        sink.username = credential_value(
+                                object, "username_env", "username_file",
+                                sink.username);
+                        sink.password = credential_value(
+                                object, "password_env", "password_file",
+                                sink.password);
+                }
+
 		        	static uint16_t port_value(const nlohmann::json& object, const char* key,
 		        		uint16_t fallback = 0) {
 		        		auto it = object.find(key);
@@ -504,6 +553,7 @@ namespace RapidIngestor{
 		        		sink.username = string_value(value, "username",
 		        			string_value(value, "user", sink.username));
 		        		sink.password = string_value(value, "password", sink.password);
+                                resolve_credentials(value, sink);
                                 sink.tls = value.value("tls", sink.tls);
                                 sink.tls_ca = string_value(value, "tls_ca",
                                         string_value(value, "ca", sink.tls_ca));
@@ -803,6 +853,7 @@ namespace RapidIngestor{
 					}
 
 					fmt::print("Sink DB type {} table {} connection {} mode {} host {} port {} target_column {} encoding {} columns {} max_batch_bytes {} backpressure_pause_bytes {} backpressure_resume_bytes {}\n",db_type, db_table,db_connection, sink.mode, sink.host, sink.port, sink.target_column, sink.encoding, sink.columns.size(), sink.max_batch_bytes, sink.backpressure_pause_bytes, sink.backpressure_resume_bytes);
+					resolve_credentials(*it, sink);
 					_sinks.addSink(sink);
 			                /*for (unsigned core = 0; core < smp::count; core++) {
                 		        	(void)loggingController<AppFlavor...>->invoke_on(core, &LoggingController<AppFlavor...>::setEventEnabled, *ev, enabled);
