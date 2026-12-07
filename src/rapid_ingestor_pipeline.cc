@@ -7,6 +7,71 @@
 
 namespace RapidIngestor {
 
+namespace {
+bool metric_pattern_matches(std::string_view value, std::string_view pattern) {
+	auto star = pattern.find('*');
+	if (star == std::string_view::npos) {
+		return value == pattern;
+	}
+	return value.substr(0, star) == pattern.substr(0, star) &&
+		value.size() >= star &&
+		value.substr(value.size() - (pattern.size() - star - 1)) ==
+			pattern.substr(star + 1);
+}
+}
+
+void ComponentMetricsRegistry::configure(const InternalMetricsSource* source) {
+	_include.clear();
+	_exclude.clear();
+	if (source) {
+		for (const auto& value : source->include) {
+			_include.emplace_back(value);
+		}
+		for (const auto& value : source->exclude) {
+			_exclude.emplace_back(value);
+		}
+	}
+	_configured = source != nullptr;
+}
+
+bool ComponentMetricsRegistry::enabled(std::string_view component) const {
+	if (!_configured) {
+		return false;
+	}
+	auto included = _include.empty() ||
+		std::any_of(_include.begin(), _include.end(),
+			[component](const auto& pattern) {
+				return metric_pattern_matches(component, pattern);
+			});
+	auto excluded = std::any_of(_exclude.begin(), _exclude.end(),
+		[component](const auto& pattern) {
+			return metric_pattern_matches(component, pattern);
+		});
+	return included && !excluded;
+}
+
+void ComponentMetricsRegistry::registerComponent(std::string_view component) {
+	if (component.empty() || !enabled(component) ||
+		_entries.find(std::string(component)) != _entries.end()) {
+		return;
+	}
+	auto value = std::make_unique<Entry>();
+	auto group = seastar::sstring("component_") + seastar::sstring(component);
+	value->metrics.add_group(group, {
+		seastar::metrics::make_counter("dispatched_total",
+			[value = value.get()] { return value->counters.dispatched; }),
+		seastar::metrics::make_counter("sink_records_total",
+			[value = value.get()] { return value->counters.sink_records; })
+	});
+	_entries.emplace(component, std::move(value));
+}
+
+ComponentMetricsRegistry::MetricsHandle* ComponentMetricsRegistry::handle(
+	std::string_view component) {
+	auto it = _entries.find(std::string(component));
+	return it == _entries.end() ? nullptr : &it->second->counters;
+}
+
 void PipelineOutputPort::emit(const InternalRecordView& record) const {
 	if (!_plan) {
 		throw std::logic_error("attempted to emit through an unbound output port");
@@ -244,9 +309,14 @@ PipelineComponentRegistry::Instance route_factory(
 
 PipelineRouter::PipelineRouter(std::vector<Sink> sinks, PipelineGraph graph,
 	seastar::sstring source_id,
+	const InternalMetricsSource* metrics_source,
 	const PipelineComponentRegistry& components,
 	const PipelinePortRegistry& ports)
-	: _components(graph.components()), _source_id(std::move(source_id)) {
+	: _components(graph.components()), _source_id(std::move(source_id)),
+	  _metrics(metrics_source), _plan() {
+	for (const auto& component : _components) {
+		_metrics.registerComponent(component.id);
+	}
 	PipelinePortRegistry effective_ports = ports;
 	for (const auto& component : _components) {
 		for (const auto& [name, tag] : component.output_ports) {
@@ -333,7 +403,8 @@ PipelineRouter::PipelineRouter(std::vector<Sink> sinks, PipelineGraph graph,
 		_instance_by_id.emplace(component.id, index);
 		_stage_by_id.emplace(component.id,
 			_plan.addNode(_instances.back().process, _instances.back().state,
-				_instances.back().pluginProcess));
+				_instances.back().pluginProcess, _metrics.handle(component.id),
+				component.is_sink));
 	}
 
 	for (const auto& component : _components) {
@@ -393,6 +464,13 @@ PipelineRouter::PipelineRouter(std::vector<Sink> sinks, PipelineGraph graph,
 	_source_stage = _stage_by_id.at(_source_id);
 	_has_source_stage = true;
 }
+
+PipelineRouter::PipelineRouter(std::vector<Sink> sinks, PipelineGraph graph,
+	seastar::sstring source_id,
+	const PipelineComponentRegistry& components,
+	const PipelinePortRegistry& ports)
+	: PipelineRouter(std::move(sinks), std::move(graph), std::move(source_id),
+		nullptr, components, ports) {}
 
 const PipelineComponentRegistry& PipelineRouter::defaultComponents() {
 	static const auto registry = [] {

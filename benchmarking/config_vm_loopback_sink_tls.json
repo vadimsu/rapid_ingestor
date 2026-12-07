@@ -41,6 +41,13 @@
 			"max_connections":1024,
 			"rate_limit_bytes_per_second":104857600,
 			"rate_limit_burst_bytes":16777216
+		},
+		"internal": {
+			"type": "internal_metrics",
+			"collection_interval": 15,
+			"include": ["rapid_ingestor_*"],
+			"exclude": [],
+			"shard_label": "shard"
 		}
 	},
 	"transforms": {
@@ -128,6 +135,12 @@
 			"backpressure_resume_rows":400000,
 			"backpressure_pause_bytes":209715200,
 			"backpressure_resume_bytes":104857600
+		},
+		"prometheus": {
+			"type": "prometheus_exporter",
+			"address": "0.0.0.0",
+			"port": 9090,
+			"path": "/metrics"
 		}
 	}
 }

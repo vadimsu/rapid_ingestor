@@ -35,7 +35,8 @@ namespace RapidIngestor{
 				seastar::sstring trusted, size_t max_input_bytes = 0,
 				size_t max_connections = 1024,
 				size_t rate_limit_bytes_per_second = 0,
-				size_t rate_limit_burst_bytes = 0);
+				size_t rate_limit_burst_bytes = 0,
+				const InternalMetricsSource* metrics_source = nullptr);
 			seastar::future<> onProtocolDone(seastar::shared_ptr<IProtocol> protocol);
 			RapidIngestorStats getStats();
 		private:

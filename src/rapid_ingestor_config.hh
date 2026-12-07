@@ -8,6 +8,8 @@
 #include <fstream>
 #include <functional>
 #include <numeric>
+#include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -205,6 +207,17 @@ namespace RapidIngestor{
 		// a single serialized `target_column`.
 		std::vector<SinkColumn> columns;
 	};
+	struct InternalMetricsSource {
+		uint32_t collection_interval = 15;
+		std::vector<seastar::sstring> include;
+		std::vector<seastar::sstring> exclude;
+		seastar::sstring shard_label = "shard";
+	};
+	struct PrometheusExporterSink {
+		seastar::sstring address = "127.0.0.1";
+		uint16_t port = 9090;
+		seastar::sstring path = "/metrics";
+	};
 	class Sinks{
 		public:
 			using iterator = std::vector<Sink>::iterator;
@@ -265,6 +278,12 @@ namespace RapidIngestor{
 			const Sources& getSources(){ return _sources; }
 			const Sinks& getSinks() { return _sinks; }	
 			const PipelineGraph& getPipeline() const { return _pipeline; }
+			const InternalMetricsSource* getInternalMetricsSource() const {
+				return _internal_metrics_source ? &_internal_metrics_source.value() : nullptr;
+			}
+			const PrometheusExporterSink* getPrometheusExporterSink() const {
+				return _prometheus_exporter_sink ? &_prometheus_exporter_sink.value() : nullptr;
+			}
 		private:
 		        	static std::string string_value(
 		        		const nlohmann::json& object, const char* key, std::string fallback = {}) {
@@ -472,6 +491,55 @@ namespace RapidIngestor{
 		        					"source '{}' must be an object", id));
 		        			}
 		        			auto type = string_value(value, "type");
+					if (type == "internal_metrics") {
+						if (_internal_metrics_source) {
+							throw std::invalid_argument(
+								"configuration permits exactly one internal_metrics source");
+						}
+						InternalMetricsSource metrics;
+						auto interval = value.find("collection_interval");
+						if (interval != value.end()) {
+							if (!interval->is_number_unsigned() &&
+								!interval->is_number_integer()) {
+								throw std::invalid_argument(
+									"internal_metrics collection_interval must be a positive integer");
+							}
+							auto seconds = interval->get<int64_t>();
+							if (seconds <= 0 ||
+								seconds > std::numeric_limits<uint32_t>::max()) {
+								throw std::invalid_argument(
+									"internal_metrics collection_interval must be positive");
+							}
+							metrics.collection_interval = static_cast<uint32_t>(seconds);
+						}
+						auto parse_names = [&](const char* key,
+							std::vector<seastar::sstring>& target) {
+							auto names = value.find(key);
+							if (names == value.end()) return;
+							if (!names->is_array()) {
+								throw std::invalid_argument(fmt::format(
+									"internal_metrics '{}' must be an array", key));
+							}
+							for (const auto& name : *names) {
+								if (!name.is_string() ||
+									name.get<std::string>().empty()) {
+									throw std::invalid_argument(fmt::format(
+										"internal_metrics '{}' entries must be non-empty strings", key));
+								}
+								target.emplace_back(name.get<std::string>());
+							}
+						};
+						parse_names("include", metrics.include);
+						parse_names("exclude", metrics.exclude);
+						metrics.shard_label = string_value(
+							value, "shard_label", metrics.shard_label);
+						if (metrics.shard_label.empty()) {
+							throw std::invalid_argument(
+								"internal_metrics shard_label must not be empty");
+						}
+						_internal_metrics_source = std::move(metrics);
+						continue;
+					}
 		        			auto protocol = string_value(value, "protocol", type);
 		        			std::transform(protocol.begin(), protocol.end(), protocol.begin(), ::tolower);
                         auto transport = string_value(value, "transport", "tcp");
@@ -574,20 +642,52 @@ namespace RapidIngestor{
 		        			throw std::invalid_argument("named 'sinks' must be an object");
 		        		}
 		        		for (const auto& [id, value] : sinks.items()) {
-		        			auto sink = parse_named_sink(id, value);
-		        			if (sink.inputs.empty()) {
-		        				throw std::invalid_argument(fmt::format(
-		        					"sink '{}' must have at least one input", id));
-		        			}
-		        			_sinks.addSink(sink);
-                        PipelineComponent component{
-                            id, string_value(value, "type", "clickhouse"),
-                            sink.inputs};
-                        component.plugin_config = value;
-                        component.is_sink = true;
-                        _pipeline.add(std::move(component));
-		        		}
-		        	}
+					auto type = string_value(value, "type");
+					if (type == "prometheus_exporter") {
+						if (_prometheus_exporter_sink) {
+							throw std::invalid_argument(
+								"configuration permits exactly one prometheus_exporter sink");
+						}
+						PrometheusExporterSink exporter;
+						exporter.address = string_value(
+							value, "address", exporter.address);
+						if (exporter.address.empty()) {
+							throw std::invalid_argument(
+								"prometheus_exporter address must not be empty");
+						}
+						exporter.port = port_value(value, "port", exporter.port);
+						if (exporter.port == 0) {
+							throw std::invalid_argument(
+								"prometheus_exporter port must be positive");
+						}
+						exporter.path = string_value(
+							value, "path", exporter.path);
+						if (exporter.path.empty() || exporter.path.front() != '/') {
+							throw std::invalid_argument(
+								"prometheus_exporter path must start with '/'");
+						}
+						_prometheus_exporter_sink = std::move(exporter);
+						continue;
+					}
+					auto sink = parse_named_sink(id, value);
+					if (sink.inputs.empty()) {
+						throw std::invalid_argument(fmt::format(
+							"sink '{}' must have at least one input", id));
+					}
+					_sinks.addSink(sink);
+PipelineComponent component{
+id, string_value(value, "type", "clickhouse"),
+sink.inputs};
+component.plugin_config = value;
+component.is_sink = true;
+_pipeline.add(std::move(component));
+				}
+				if (static_cast<bool>(_internal_metrics_source) !=
+	static_cast<bool>(_prometheus_exporter_sink)) {
+throw std::invalid_argument(
+	"internal_metrics and prometheus_exporter must be configured together");
+				}
+			}
 
 		        	void process_pipeline_transforms(const nlohmann::json& transforms) {
 		        		if (!transforms.is_object()) {
@@ -900,5 +1000,7 @@ namespace RapidIngestor{
 			Sources _sources;
 			Sinks _sinks;
 			PipelineGraph _pipeline;
+			std::optional<InternalMetricsSource> _internal_metrics_source;
+			std::optional<PrometheusExporterSink> _prometheus_exporter_sink;
 	};
 }

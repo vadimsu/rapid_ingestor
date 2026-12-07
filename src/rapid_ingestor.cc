@@ -1,9 +1,11 @@
 
 #include<chrono>
 #include <seastar/core/app-template.hh>
+#include <seastar/core/prometheus.hh>
 #include <seastar/core/reactor.hh>
 #include <seastar/core/seastar.hh>
 #include <seastar/core/when_all.hh>
+#include <seastar/http/httpd.hh>
 #include "rapid_ingestor_config.hh"
 #include "rapid_ingestor_tcp_af_helper.hh"
 #include "rapid_ingestor_unix_af_helper.hh"
@@ -16,6 +18,7 @@ std::vector<seastar::sharded<RapidIngestor::Listener>*> listeners;
 //seastar::timer<> statsTimer = seastar::timer<>();
 std::vector<seastar::timer<>> statsTimers;
 RapidIngestor::RapidIngestorStats gMessagesProcessed;
+seastar::sharded<seastar::httpd::http_server_control> gPrometheusServers;
 
 seastar::future<RapidIngestor::RapidIngestorStats> get_all_stats(seastar::sharded<RapidIngestor::Listener>* listener){
 	return listener->map_reduce(seastar::adder<RapidIngestor::RapidIngestorStats>(),&RapidIngestor::Listener::getStats);
@@ -30,10 +33,40 @@ int main(int argc, char **argv){
 			seastar::lw_shared_ptr<RapidIngestor::Config> config = seastar::make_lw_shared<RapidIngestor::Config>(args["config"].as<seastar::sstring>());
 		seastar::engine().at_exit([] {
 			fmt::print("at_exist\n");
-                        return seastar::make_ready_future<>();
+			return gPrometheusServers.stop();
                 });
 		fmt::print("main\n");
-		return config->read().then([config]{
+		return gPrometheusServers.start().then([config] {
+			return config->read();
+		}).then([config]{
+				auto exporter = config->getPrometheusExporterSink();
+				seastar::future<> exporter_start =
+					seastar::make_ready_future<>();
+				if (exporter) {
+					seastar::prometheus::config prometheus_config;
+					prometheus_config.prefix = "rapid_ingestor";
+					exporter_start = gPrometheusServers.invoke_on(0,
+						[exporter, prometheus_config](
+							seastar::httpd::http_server_control& server) {
+						return server.start("rapid_ingestor_prometheus").then(
+							[exporter, prometheus_config, &server] {
+						return seastar::prometheus::add_prometheus_routes(
+							server.server(),
+							prometheus_config);
+					}).then([exporter, &server] {
+						if (exporter->path != "/metrics") {
+							fmt::print(stderr,
+								"prometheus_exporter path '{}' is parsed but Seastar's "
+								"built-in metrics handler is exposed at /metrics\n",
+								exporter->path);
+						}
+						return server.listen(seastar::socket_address(
+							seastar::ipv4_addr(
+								std::string(exporter->address), exporter->port)));
+					});
+					});
+				}
+				return exporter_start.then([config] {
 				const auto& sources = config->getSources();
 				auto src = sources.begin();
 				size_t source_index = 0;
@@ -67,7 +100,8 @@ int main(int argc, char **argv){
 						auto pipeline = config->getPipeline();
 						return listener->invoke_on_all(
 							[sink_configs = std::move(sink_configs),
-							 pipeline = std::move(pipeline), source, source_id]
+							 pipeline = std::move(pipeline), source, source_id,
+							 metrics_source = config->getInternalMetricsSource()]
 							(RapidIngestor::Listener& local_listener) mutable {
 							return local_listener.listen(
 								source.ipaddr, source.port, sink_configs, pipeline,
@@ -75,7 +109,8 @@ int main(int argc, char **argv){
 								source.cert, source.trusted,
 								source.max_input_bytes, source.max_connections,
 								source.rate_limit_bytes_per_second,
-								source.rate_limit_burst_bytes);
+								source.rate_limit_burst_bytes,
+								metrics_source);
 							}).handle_exception(
 							[source](std::exception_ptr ep) {
 							fmt::print(stderr,
@@ -92,6 +127,7 @@ int main(int argc, char **argv){
 				}
 				return seastar::when_all(futs.begin(), futs.end()).then([] (auto futs){
 					return seastar::make_ready_future<>();
+				});
 				});
 			});
 		});

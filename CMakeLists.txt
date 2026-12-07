@@ -100,6 +100,19 @@ target_link_libraries(config_pipeline_test PRIVATE Seastar::seastar)
 add_test(NAME config_pipeline_test
         COMMAND config_pipeline_test)
 
+add_executable(metrics_config_test
+        tests/metrics_config_test.cc)
+target_include_directories(metrics_config_test PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/seastar/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/json/include)
+target_compile_definitions(metrics_config_test PRIVATE
+        SEASTAR_SSTRING SEASTAR_HEAPPROF
+        SEASTAR_SCHEDULING_GROUPS_COUNT=16)
+target_link_libraries(metrics_config_test PRIVATE Seastar::seastar)
+add_test(NAME metrics_config_test
+        COMMAND metrics_config_test)
+
 add_executable(record_ownership_test
         tests/record_ownership_test.cc)
 target_include_directories(record_ownership_test PRIVATE

@@ -13,10 +13,12 @@ seastar::future<> Listener::listen(seastar::sstring ip, uint16_t port,
 	seastar::sstring source_id, seastar::sstring protocol_type,
 	seastar::sstring key, seastar::sstring cert, seastar::sstring trusted,
 	size_t max_input_bytes, size_t max_connections,
-	size_t rate_limit_bytes_per_second, size_t rate_limit_burst_bytes) {
+	size_t rate_limit_bytes_per_second, size_t rate_limit_burst_bytes,
+	const InternalMetricsSource* metrics_source) {
 	try {
 		_router = seastar::make_lw_shared<PipelineRouter>(
-			std::move(sinks), std::move(graph), std::move(source_id));
+			std::move(sinks), std::move(graph), std::move(source_id),
+			metrics_source);
 	} catch (...) {
 		fmt::print(stderr, "pipeline router construction failed for {}:{} ({})\n",
 			ip, port, protocol_type);

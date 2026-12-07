@@ -5,6 +5,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include <seastar/core/metrics.hh>
 #include <seastar/core/seastar.hh>
 
 #include "rapid_ingestor_clickhouse_sink.hh"
@@ -16,6 +17,34 @@ namespace RapidIngestor {
 class PipelineExecutionPlan;
 class PipelineOutputPort;
 class PluginContext;
+
+class ComponentMetricsRegistry {
+public:
+	struct MetricsHandle {
+		uint64_t dispatched = 0;
+		uint64_t sink_records = 0;
+	};
+
+	ComponentMetricsRegistry() = default;
+	explicit ComponentMetricsRegistry(const InternalMetricsSource* source) {
+		configure(source);
+	}
+	void configure(const InternalMetricsSource* source);
+	void registerComponent(std::string_view component);
+	MetricsHandle* handle(std::string_view component);
+
+private:
+	struct Entry {
+		MetricsHandle counters;
+		seastar::metrics::metric_groups metrics;
+	};
+	std::unordered_map<std::string, std::unique_ptr<Entry>> _entries;
+	std::vector<std::string> _include;
+	std::vector<std::string> _exclude;
+	bool _configured = false;
+
+	bool enabled(std::string_view component) const;
+};
 
 struct PluginCapabilities {
 	bool acceptsRecords = false;
@@ -217,11 +246,16 @@ public:
 		std::unordered_map<std::string, std::vector<size_t>,
 			PipelineStringHash, PipelineStringEqual> outputs_by_tag;
 		std::vector<size_t> untagged_outputs;
+		ComponentMetricsRegistry::MetricsHandle* metrics = nullptr;
+		bool metric_sink = false;
 	};
 
 	size_t addNode(ProcessFn process, void* state,
-		PluginProcessFn plugin_process = nullptr) {
-		_nodes.push_back({process, state, plugin_process, {}, {}, {}, {}});
+		PluginProcessFn plugin_process = nullptr,
+		ComponentMetricsRegistry::MetricsHandle* metrics = nullptr,
+		bool metric_sink = false) {
+		_nodes.push_back({process, state, plugin_process, {}, {}, {}, {},
+			metrics, metric_sink});
 		return _nodes.size() - 1;
 	}
 
@@ -237,6 +271,12 @@ public:
 	void dispatch(size_t node, std::string_view tag,
 		const StackLogFrame& frame) {
 		auto& current = _nodes[node];
+		if (current.metrics) {
+			++current.metrics->dispatched;
+			if (current.metric_sink) {
+				++current.metrics->sink_records;
+			}
+		}
 		if (current.plugin_process) {
 			InternalRecordView record{
 				.signal = TelemetrySignal::Logs,
@@ -274,7 +314,6 @@ public:
 	const PluginContext& context(size_t node) const {
 		return _nodes[node].plugin_context;
 	}
-
 private:
 	std::vector<Node> _nodes;
 };
@@ -283,8 +322,13 @@ class PipelineRouter {
 public:
 	PipelineRouter(std::vector<Sink> sinks, PipelineGraph graph,
 		seastar::sstring source_id,
+		const InternalMetricsSource* metrics_source = nullptr,
 		const PipelineComponentRegistry& components = defaultComponents(),
 		const PipelinePortRegistry& ports = defaultPorts());
+	PipelineRouter(std::vector<Sink> sinks, PipelineGraph graph,
+		seastar::sstring source_id,
+		const PipelineComponentRegistry& components,
+		const PipelinePortRegistry& ports);
 
 	seastar::future<> start();
 	void add(std::string_view tag, const StackLogFrame& frame);
@@ -298,6 +342,7 @@ private:
 	std::unordered_map<seastar::sstring, size_t> _instance_by_id;
 	std::unordered_map<seastar::sstring, size_t> _stage_by_id;
 	std::vector<PipelineComponent> _components;
+	ComponentMetricsRegistry _metrics;
 	PipelineExecutionPlan _plan;
 	seastar::sstring _source_id;
 	size_t _source_stage = 0;

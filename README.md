@@ -88,6 +88,43 @@ Component process functions and typed named output ports are supplied by
 registries at startup. A source may also declare its port mappings in the
 configuration; these are merged into the per-pipeline registry. A port
 registration maps a source component type and port name to its runtime tag.
+
+## Internal metrics (MVP)
+
+The process-level metrics endpoint is enabled by configuring exactly one
+`internal_metrics` source and exactly one `prometheus_exporter` sink:
+
+```json
+{
+  "sources": {
+    "internal": {
+      "type": "internal_metrics",
+      "collection_interval": 15,
+      "include": ["rapid_ingestor_*"],
+      "exclude": [],
+      "shard_label": "shard"
+    }
+  },
+  "sinks": {
+    "prometheus": {
+      "type": "prometheus_exporter",
+      "address": "0.0.0.0",
+      "port": 9090,
+      "path": "/metrics"
+    }
+  }
+}
+```
+
+The configuration parser validates cardinality, interval, port, path, and
+include/exclude values. The endpoint uses Seastar's Prometheus facilities and exports both Seastar
+metrics and per-component pipeline counters (`dispatched_total` and
+`sink_records_total`) at `/metrics`. Include/exclude patterns apply to
+component IDs and support a single `*` wildcard; excluded components do not
+register counters. Seastar currently registers that route at a fixed path; a
+configured non-default `path` is preserved and reported at startup, but the
+scrape URL remains `/metrics`. The exporter control plane is sharded but binds
+one endpoint on shard 0, avoiding one listening socket per shard.
 Tagged edges are compiled into `tag -> edge-index` buckets, while
 untagged edges use a separate direct bucket. Consequently, a record does not
 scan all outgoing edges to find matching ports; adding a new component or
