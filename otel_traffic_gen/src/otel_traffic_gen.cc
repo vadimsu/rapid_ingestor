@@ -4,6 +4,7 @@
 #include <seastar/core/when_all.hh>
 #include <seastar/net/api.hh>
 #include <seastar/net/inet_address.hh>
+#include <seastar/net/tls.hh>
 
 #include <nghttp2/nghttp2.h>
 #include <opentelemetry/proto/collector/logs/v1/logs_service.pb.h>
@@ -190,11 +191,14 @@ public:
 
     seastar::future<> run(
         seastar::socket_address target, Signal signal, unsigned connections,
-        uint64_t batches, uint32_t rate) {
+        uint64_t batches, uint32_t rate,
+        seastar::shared_ptr<seastar::tls::certificate_credentials> tls_credentials,
+        seastar::sstring tls_server_name) {
         std::vector<seastar::future<>> futures;
         futures.reserve(connections);
         for (unsigned i = 0; i < connections; ++i) {
-            futures.push_back(run_connection(target, signal, batches, rate));
+            futures.push_back(run_connection(
+                target, signal, batches, rate, tls_credentials, tls_server_name));
         }
         co_await seastar::when_all_succeed(std::move(futures));
     }
@@ -202,8 +206,16 @@ public:
 private:
     seastar::future<> run_connection(
         seastar::socket_address target, Signal signal,
-        uint64_t batches, uint32_t rate) {
-        auto fd = co_await seastar::connect(target);
+        uint64_t batches, uint32_t rate,
+        seastar::shared_ptr<seastar::tls::certificate_credentials> tls_credentials,
+        const seastar::sstring& tls_server_name) {
+        seastar::connected_socket fd;
+        if (tls_credentials) {
+            fd = co_await seastar::tls::connect(
+                tls_credentials, target, tls_server_name);
+        } else {
+            fd = co_await seastar::connect(target);
+        }
         auto input = fd.input();
         auto output = fd.output();
         nghttp2_session* session = nullptr;
@@ -319,9 +331,23 @@ int main(int argc, char** argv) {
             "OTLP signal: traces, metrics, or logs")
         ("connections", bpo::value<unsigned>()->default_value(1), "connections per core")
         ("batches", bpo::value<uint64_t>()->default_value(0), "batches per connection, 0 = unlimited")
-        ("rate", bpo::value<uint32_t>()->default_value(0), "batches/sec/connection, 0 = unlimited");
+        ("rate", bpo::value<uint32_t>()->default_value(0), "batches/sec/connection, 0 = unlimited")
+        ("tls-ca", bpo::value<seastar::sstring>()->default_value({}),
+            "PEM CA file for TLS server verification")
+        ("trusted", bpo::value<seastar::sstring>()->default_value({}),
+            "alias for --tls-ca")
+        ("tls-cert", bpo::value<seastar::sstring>()->default_value({}),
+            "PEM client certificate for mutual TLS")
+        ("certificate", bpo::value<seastar::sstring>()->default_value({}),
+            "alias for --tls-cert")
+        ("tls-key", bpo::value<seastar::sstring>()->default_value({}),
+            "PEM client private key for mutual TLS")
+        ("key", bpo::value<seastar::sstring>()->default_value({}),
+            "alias for --tls-key")
+        ("tls-server-name", bpo::value<seastar::sstring>()->default_value("localhost"),
+            "TLS server name used for certificate verification");
 
-    return app.run(argc, argv, [&app] {
+    return app.run(argc, argv, [&app]() -> seastar::future<> {
         auto& config = app.configuration();
         auto target = make_target_address(
             config["host"].as<seastar::sstring>(),
@@ -331,15 +357,41 @@ int main(int argc, char** argv) {
         auto connections = config["connections"].as<unsigned>();
         auto batches = config["batches"].as<uint64_t>();
         auto rate = config["rate"].as<uint32_t>();
+        auto tls_ca = config["tls-ca"].as<seastar::sstring>();
+        auto tls_cert = config["tls-cert"].as<seastar::sstring>();
+        auto tls_key = config["tls-key"].as<seastar::sstring>();
+        if (tls_ca.empty()) tls_ca = config["trusted"].as<seastar::sstring>();
+        if (tls_cert.empty()) tls_cert = config["certificate"].as<seastar::sstring>();
+        if (tls_key.empty()) tls_key = config["key"].as<seastar::sstring>();
+        auto tls_server_name = config["tls-server-name"].as<seastar::sstring>();
+        seastar::shared_ptr<seastar::tls::certificate_credentials> tls_credentials;
+        if (!tls_ca.empty() || !tls_cert.empty() || !tls_key.empty()) {
+            if (tls_ca.empty()) {
+                throw std::invalid_argument("--tls-ca is required when TLS is enabled");
+            }
+            if (tls_cert.empty() != tls_key.empty()) {
+                throw std::invalid_argument(
+                    "--tls-cert and --tls-key must be provided together");
+            }
+            tls_credentials = seastar::make_shared<
+                seastar::tls::certificate_credentials>();
+            co_await tls_credentials->set_x509_trust_file(
+                tls_ca, seastar::tls::x509_crt_format::PEM);
+            if (!tls_cert.empty()) {
+                co_await tls_credentials->set_x509_key_file(
+                    tls_cert, tls_key, seastar::tls::x509_crt_format::PEM);
+            }
+        }
 
         auto workers = seastar::make_lw_shared<seastar::sharded<Worker>>();
-        return workers->start().then([workers, target, signal, connections, batches, rate] {
-            return workers->invoke_on_all(
-                [target, signal, connections, batches, rate](Worker& worker) {
-                    return worker.run(target, signal, connections, batches, rate);
-                }).finally([workers] {
-                    return workers->stop().finally([workers] {});
-                });
-        });
+        co_await workers->start();
+        co_await workers->invoke_on_all(
+            [target, signal, connections, batches, rate,
+             tls_credentials, tls_server_name](Worker& worker) {
+                return worker.run(target, signal, connections, batches, rate,
+                    tls_credentials, tls_server_name);
+            }).finally([workers] {
+                return workers->stop();
+            });
     });
 }

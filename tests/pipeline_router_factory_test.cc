@@ -13,6 +13,13 @@ struct FilterState {
 	RapidIngestor::PipelineStringFilter predicate;
 };
 
+std::string plugin_config_field;
+
+struct PluginState {
+	RapidIngestor::PipelineOutputPort output;
+	size_t received = 0;
+};
+
 void memory_process(RapidIngestor::PipelineExecutionPlan&, size_t, void* raw,
 	std::string_view, const RapidIngestor::StackLogFrame&) {
 	++static_cast<MemoryState*>(raw)->received;
@@ -42,6 +49,37 @@ RapidIngestor::PipelineComponentRegistry::Instance memory_factory(
 		}};
 }
 
+bool plugin_init(RapidIngestor::PluginInfo& info) {
+	info.name = "test_plugin";
+	info.apiVersion = "1";
+	info.capabilities.acceptsRecords = true;
+	info.capabilities.supportsBackpressure = true;
+	return info.core.pluginApiVersion == 1 &&
+		info.core.supportsMaterializedRecords;
+}
+
+void plugin_bind(void* raw, const RapidIngestor::PluginContext& context) {
+	static_cast<PluginState*>(raw)->output = context.output();
+}
+
+void plugin_process(void* raw, const RapidIngestor::InternalRecordView& record,
+	const RapidIngestor::PluginContext&) {
+	auto* state = static_cast<PluginState*>(raw);
+	++state->received;
+	state->output.emit(record);
+}
+
+RapidIngestor::PipelineComponentRegistry::Instance plugin_factory(
+	const nlohmann::json& config) {
+	plugin_config_field = config.value("field", "");
+	auto* state = new PluginState;
+	std::shared_ptr<void> owner(state, [](void* raw) {
+		delete static_cast<PluginState*>(raw);
+	});
+	return {nullptr, state, std::move(owner), nullptr, nullptr, nullptr, nullptr,
+		&plugin_process, &plugin_bind};
+}
+
 RapidIngestor::PipelineComponentRegistry::Instance filter_factory(
 	const RapidIngestor::PipelineComponent& component, const RapidIngestor::Sink*) {
 	auto* state = new FilterState{
@@ -54,6 +92,27 @@ RapidIngestor::PipelineComponentRegistry::Instance filter_factory(
 		delete static_cast<FilterState*>(raw);
 	});
 	return {&filter_process, state, std::move(owner), nullptr, nullptr, nullptr,
+		nullptr};
+}
+
+void route_process(RapidIngestor::PipelineExecutionPlan& plan, size_t node,
+	void* raw, std::string_view, const RapidIngestor::StackLogFrame& value) {
+	auto* route = static_cast<const RapidIngestor::PipelineRoute*>(raw);
+	for (const auto& rule : route->rules) {
+		if (route->matches(rule, value)) {
+			plan.emit(node, rule.tag, value);
+		}
+	}
+}
+
+RapidIngestor::PipelineComponentRegistry::Instance route_factory(
+	const RapidIngestor::PipelineComponent& component,
+	const RapidIngestor::Sink*) {
+	auto* state = new RapidIngestor::PipelineRoute{component.route_rules};
+	std::shared_ptr<void> owner(state, [](void* raw) {
+		delete static_cast<RapidIngestor::PipelineRoute*>(raw);
+	});
+	return {&route_process, state, std::move(owner), nullptr, nullptr, nullptr,
 		nullptr};
 }
 
@@ -100,16 +159,51 @@ int main() {
 	components.registerType("opentelemetry", &source_process);
 	components.registerType("custom_source", &source_process);
 	components.registerFactory("filter", &filter_factory);
+	components.registerFactory("route", &route_factory);
 	components.registerFactory("memory_sink", &memory_factory);
+	components.registerPlugin("custom_plugin", &plugin_init, &plugin_factory);
+
+	auto plugin_info = components.pluginInfo("custom_plugin");
+	if (!plugin_info || plugin_info->name != "test_plugin" ||
+		!plugin_info->capabilities.supportsBackpressure) {
+		std::cerr << "plugin metadata was not registered\n";
+		return 1;
+	}
+	PipelineComponent plugin_component{"plugin", "custom_plugin", {}};
+	plugin_component.plugin_config = {{"field", "status"}};
+	auto plugin_instance = components.create(plugin_component, nullptr);
+	if (plugin_config_field != "status" || !plugin_instance.pluginProcess) {
+		std::cerr << "plugin factory did not receive its configuration\n";
+		return 1;
+	}
 
 	PipelinePortRegistry ports;
 	ports.registerPort("opentelemetry", "traces", "otel.trace");
 
+	PipelineGraph plugin_graph;
+	plugin_graph.add({"source", "opentelemetry", {}});
+	PipelineComponent plugin_node{"plugin_node", "custom_plugin", {"source"}};
+	plugin_node.plugin_config = {{"field", "status"}};
+	plugin_graph.add(std::move(plugin_node));
+	plugin_graph.add({"plugin_sink", "memory_sink", {"plugin_node"}});
+	plugin_graph.validate();
+	Sink plugin_sink;
+	plugin_sink.id = "plugin_sink";
+	PipelineRouter plugin_router({plugin_sink}, std::move(plugin_graph),
+		"source", components, ports);
+	plugin_router.add("otel.trace", frame("plugin"));
+	if (plugin_router.rowsInserted() != 1) {
+		std::cerr << "plugin output handle did not emit to downstream sink\n";
+		return 1;
+	}
+
 	PipelineGraph graph;
 	graph.add({"source", "opentelemetry", {}});
 	graph.add({"keep_errors", "filter", {"source.traces"}, "status", "error"});
-	graph.add({"sink_a", "memory_sink", {"keep_errors"}});
-	graph.add({"sink_b", "memory_sink", {"keep_errors"}});
+	graph.add({"keep_errors_again", "filter", {"keep_errors"},
+		"status", "error"});
+	graph.add({"sink_a", "memory_sink", {"keep_errors_again"}});
+	graph.add({"sink_b", "memory_sink", {"keep_errors_again"}});
 	graph.validate();
 
 	Sink sink_a;
@@ -178,6 +272,33 @@ int main() {
 	custom_router.add("custom.events", frame("custom"));
 	if (custom_router.rowsInserted() != 1) {
 		std::cerr << "custom registered port did not route\n";
+		return 1;
+	}
+
+	PipelineGraph route_graph;
+	route_graph.add({"source", "opentelemetry", {}});
+	PipelineComponent route{"branch", "route", {"source.traces"}};
+	route.route_rules = {
+		{"errors", "route.errors", "status", "error", 0, false,
+			PipelineFilterValueKind::String},
+		{"ok", "route.ok", "status", "ok", 0, false,
+			PipelineFilterValueKind::String}};
+	route.output_ports = {
+		{"errors", "route.errors"}, {"ok", "route.ok"}};
+	route_graph.add(std::move(route));
+	route_graph.add({"error_sink", "memory_sink", {"branch.errors"}});
+	route_graph.add({"ok_sink", "memory_sink", {"branch.ok"}});
+	route_graph.validate();
+	Sink error_sink;
+	error_sink.id = "error_sink";
+	Sink ok_sink;
+	ok_sink.id = "ok_sink";
+	PipelineRouter route_router({error_sink, ok_sink}, std::move(route_graph),
+		"source", components, ports);
+	route_router.add("otel.trace", frame("error"));
+	route_router.add("otel.trace", frame("ok"));
+	if (route_router.rowsInserted() != 2) {
+		std::cerr << "route transform did not select named branches\n";
 		return 1;
 	}
 

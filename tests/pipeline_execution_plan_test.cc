@@ -31,6 +31,12 @@ RapidIngestor::StackLogFrame make_frame(std::string_view value) {
 int main() {
 	using namespace RapidIngestor;
 
+	ProtocolEngine empty_engine;
+	if (empty_engine.getUnparsedBufferSize() != 0) {
+		std::cerr << "empty parser buffer size test failed\n";
+		return 1;
+	}
+
 	PipelineStringFilter filter{"status", "error"};
 	if (!filter.matches(make_frame("error")) ||
 		filter.matches(make_frame("ok"))) {

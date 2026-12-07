@@ -166,6 +166,11 @@ ClickHouseSink::ClickHouseSink(const Sink& config)
 		, _dbname(config.dbname)
 		, _username(config.username)
 		, _password(config.password)
+		, _tls(config.tls)
+		, _tlsCa(config.tls_ca)
+		, _tlsCert(config.tls_cert)
+		, _tlsKey(config.tls_key)
+		, _tlsServerName(config.tls_server_name)
 		, _maxBatchBytes(config.max_batch_bytes)
 		, _backpressurePauseBytes(config.backpressure_pause_bytes)
 		, _backpressureResumeBytes(config.backpressure_resume_bytes)
@@ -198,7 +203,9 @@ ClickHouseSink::ClickHouseSink(const Sink& config)
 // Connects, creates the landing table if needed, and adds the per-mode
 // materialized projection. Must complete before add() is used.
 seastar::future<> ClickHouseSink::start() {
-	_conn = co_await ClickHouseNative::ClickHouseNativeConnection::connect(_host, _port, _dbname, _username, _password);
+	_conn = co_await ClickHouseNative::ClickHouseNativeConnection::connect(
+		_host, _port, _dbname, _username, _password, _tls, _tlsCa, _tlsCert,
+		_tlsKey, _tlsServerName);
 	fmt::print("Clickhouse connection established\n");
 
 	if (!_columns.empty()) {
@@ -403,11 +410,19 @@ seastar::future<> ClickHouseSink::flush() {
 	auto table = _table;
 	_flushInProgress = true;
 	_capacityAvailable.broadcast();
-	co_await _conn->insertRows(_table, std::move(batch)).then([this, rows=batch.rows] {
+	auto rows = batch.rows;
+	co_await _conn->insertRows(_table, std::move(batch)).then([this, rows] {
 		_rowsInserted += rows;
 	}).handle_exception([table] (std::exception_ptr ep) {
-		//fmt::print("ClickHouse sink: insert into {} failed: {}\n", table, ep);
-//		std::cout<<"ClickHouse sink: insert into "<<table<<" failed: "<<ep<<std::endl;
+		try {
+			std::rethrow_exception(ep);
+		} catch (const std::exception& error) {
+			fmt::print(stderr, "ClickHouse sink: insert into '{}' failed: {}\n",
+				table, error.what());
+		} catch (...) {
+			fmt::print(stderr,
+				"ClickHouse sink: insert into '{}' failed with unknown error\n", table);
+		}
 		return seastar::make_ready_future<>();
 	});
 	_pendingBytes = 0;//after as it serves backpressure

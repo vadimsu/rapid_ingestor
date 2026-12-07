@@ -22,6 +22,7 @@ include_directories(
 link_directories(nghttp2/lib/.libs)
 
 set(RAPID_INGESTOR_CORE_SOURCES
+	src/rapid_ingestor_pipeline.cc
 	src/rapid_ingestor_listener.cc
 	src/rapid_ingestor_forward_protocol.cc
 	src/rapid_ingestor_otel.cc
@@ -98,3 +99,54 @@ target_compile_definitions(config_pipeline_test PRIVATE
 target_link_libraries(config_pipeline_test PRIVATE Seastar::seastar)
 add_test(NAME config_pipeline_test
         COMMAND config_pipeline_test)
+
+add_executable(metrics_config_test
+        tests/metrics_config_test.cc)
+target_include_directories(metrics_config_test PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/seastar/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/json/include)
+target_compile_definitions(metrics_config_test PRIVATE
+        SEASTAR_SSTRING SEASTAR_HEAPPROF
+        SEASTAR_SCHEDULING_GROUPS_COUNT=16)
+target_link_libraries(metrics_config_test PRIVATE Seastar::seastar)
+add_test(NAME metrics_config_test
+        COMMAND metrics_config_test)
+
+add_executable(record_ownership_test
+        tests/record_ownership_test.cc)
+target_include_directories(record_ownership_test PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/seastar/include)
+target_compile_definitions(record_ownership_test PRIVATE
+        SEASTAR_SSTRING SEASTAR_HEAPPROF
+        SEASTAR_SCHEDULING_GROUPS_COUNT=16)
+target_link_libraries(record_ownership_test PRIVATE Seastar::seastar)
+add_test(NAME record_ownership_test
+        COMMAND record_ownership_test)
+
+add_executable(admission_control_test
+        tests/admission_control_test.cc)
+target_include_directories(admission_control_test PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/seastar/include)
+target_compile_definitions(admission_control_test PRIVATE
+        SEASTAR_SSTRING SEASTAR_HEAPPROF
+        SEASTAR_SCHEDULING_GROUPS_COUNT=16)
+target_link_libraries(admission_control_test PRIVATE Seastar::seastar)
+add_test(NAME admission_control_test
+        COMMAND admission_control_test)
+
+add_executable(message_parser_regression_test
+        tests/message_parser_regression_test.cc)
+target_include_directories(message_parser_regression_test PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/seastar/include)
+target_compile_definitions(message_parser_regression_test PRIVATE
+        SEASTAR_SSTRING SEASTAR_HEAPPROF
+        SEASTAR_SCHEDULING_GROUPS_COUNT=16)
+target_link_libraries(message_parser_regression_test PRIVATE
+        ZLIB::ZLIB
+        Seastar::seastar)
+add_test(NAME message_parser_regression_test
+        COMMAND message_parser_regression_test)

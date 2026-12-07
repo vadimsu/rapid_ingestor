@@ -35,11 +35,15 @@ seastar::future<RapidIngestorStats> ForwardProtocol::onAccepted(seastar::lw_shar
 			}
 			return do_receive();
 		}).then([this]{
-			return _listener->onProtocolDone(this->shared_from_this()).then([this] {
-				_stats.messagesParsed = _protocolEngine.getElementCount();
-				_stats.unparsedBufferSize = _protocolEngine.getUnparsedBufferSize();
-				return seastar::make_ready_future<RapidIngestorStats>(getStats());
-			});
+			_stats.messagesParsed = _protocolEngine.getElementCount();
+			_stats.unparsedBufferSize = _protocolEngine.getUnparsedBufferSize();
+			auto stats = _stats;
+			auto protocol = shared_from_this();
+			return _listener->onProtocolDone(std::move(protocol)).then(
+				[stats = std::move(stats)]() mutable {
+					return seastar::make_ready_future<RapidIngestorStats>(
+						std::move(stats));
+				});
 		});
 }
 

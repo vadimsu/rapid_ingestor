@@ -1,7 +1,9 @@
 #pragma once
 #include <seastar/core/temporary_buffer.hh>
 #include <seastar/net/packet.hh>
+#include <seastar/core/print.hh>
 #include <string_view>
+#include <cstring>
 #include <iostream>
 #include <optional>
 #include <bit>
@@ -446,7 +448,9 @@ public:
     }
 
     uint64_t getElementCount() { return _eventsCount; }
-    uint64_t getUnparsedBufferSize() { return _packet_chain.len(); }
+    uint64_t getUnparsedBufferSize() {
+        return _packet_chain ? _packet_chain.len() : 0;
+    }
 
     // Invoked synchronously (before any co_await) once per fully-parsed
     // record. Callees must copy out whatever they need before returning -
@@ -544,6 +548,17 @@ public:
     }
 
     int process_incoming_packet() {
+        try {
+            return process_incoming_packet_impl();
+        } catch (const std::exception&) {
+            // Malformed MessagePack must terminate this connection, not
+            // escape into the protocol/event loop.
+            return -1;
+        }
+    }
+
+private:
+    int process_incoming_packet_impl() {
         // Guard: cap how much unparsed backlog a single connection may hold,
         // regardless of what any declared length claims (protects against
         // slow/adversarial clients that never complete a message).
@@ -576,6 +591,7 @@ public:
         } else if (ret == -1) {
             return 1;
         }
+
 //        fmt::print("tag len {}\n", tag_len);
 //        for (auto i = 0; i < (int)tag_len; i++) fmt::print("{}\n", tag.data()[i]);
 
@@ -637,6 +653,7 @@ public:
         return 0;
     }
 
+public:
     PacketCursorFull _cursor;
 
 private:

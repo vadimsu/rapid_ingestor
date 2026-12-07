@@ -62,6 +62,11 @@ Memory management:
 - Completeness of the next message is probed non-destructively (cursor snapshot/restore) before committing to parse it, so a partial message never corrupts parser state
 - `seastar::net::packet`'s fragment deleters are chained for the lifetime of the whole packet, so trimming/consuming fragments alone does not free memory - the engine periodically compacts the unconsumed tail into a fresh packet to actually reclaim memory from already-parsed data
 - Hard caps on tag length, entry counts, blob size, decompressed size and total unparsed backlog bound memory use regardless of what a (possibly adversarial) client declares; violations are treated as fatal and the connection is closed
+- Record ownership has three explicit modes:
+	- borrowed `InternalRecordView` values are zero-copy and valid only during the parser callback
+	- retained `OwnedRecord` values share an immutable backing owner and report the full retained byte count
+	- materialized `OwnedRecord` values copy field data into record-owned strings and do not retain parser buffers
+  Retention falls back to materialization when no backing owner is available. The backing owner is intentionally not exposed as a Seastar or MsgPack type; future protocol adapters can attach packet or decompression storage without changing the record contract. Retained bytes must be included in backpressure accounting because one record may keep unrelated records in the same input buffer alive.
 
 Configuration:
 
@@ -72,8 +77,8 @@ Configuration:
   `ports` object whose values are runtime tags. The compiler validates
   references, duplicate IDs, cycles, and computes a deterministic topological
   order. Unknown or conflicting ports fail during runtime-plan compilation.
-  Transforms are currently compiled only; execution will be added with the
-  pipeline runtime.
+  Synchronous `filter` and named equality-branch `route` transforms execute
+  through the compiled runtime plan.
 - Example sink configs under `benchmarking/`, one per mode:
 	- `config.json` / `config_vm_loopback.json` / `config_unixdomain.json` - default single-column `raw_text` mode (unchanged `payload` column)
 	- `config_single_column_text.json` - single-column mode with a renamed `target_column` and explicit flat-text `encoding`
@@ -101,6 +106,22 @@ Configuration:
 - Factories return opaque runtime instances containing the process callback,
   state ownership, lifecycle, backpressure, and statistics callbacks. The
   router therefore does not construct concrete sink objects directly.
+- The internal plugin registration seam extends the component registry with
+  capability negotiation (`PluginInfo`), plugin initialization, and factories
+  that receive only the component's JSON configuration subtree. Plugin names
+  are the same strings used by configuration `type` fields. Legacy built-in
+  factories remain supported while plugin factories are introduced.
+- Plugin configuration is validated for registration and capability metadata
+  before a per-component factory is invoked. A borrowed record view remains
+  shard-local and callback-scoped; cross-core or asynchronous plugins must
+  first create an owned record and transfer that ownership explicitly.
+- Plugin factories may return an `onData` callback and an optional bind
+  callback. After graph edges are compiled, the core gives the bind callback
+  prebound default and named output handles. Plugins should retain those
+  handles during binding and emit records through them; output names are not
+  resolved on the per-record path. Missing named ports fail during binding,
+  while the default output represents the component's untagged downstream
+  edges.
 
 Output: ClickHouse sink (native TCP protocol):
 
@@ -121,7 +142,40 @@ Output: ClickHouse sink (native TCP protocol):
 Current status / not yet implemented:
 
 - ClickHouse sink: implemented for all 4 single-column modes plus the multi-column/superset-schema mode, but no retry/reconnect on connection loss or insert failure, no per-tag routing to multiple tables/modes, no backpressure into the receive path
-- TLS listener support: not implemented (parsed from config, logged as unsupported)
+- TLS listener support: enabled for TCP sources when `certificate` and `key`
+  are configured. PEM credentials are loaded before accepting connections;
+  `trusted` optionally enables mutual TLS and requires a client certificate
+  signed by that trust store. Unix-domain sources remain unencrypted.
+- The Forward and OTLP traffic generators support `--tls-ca` for server
+  verification and optional `--tls-cert`/`--tls-key` client credentials for
+  mutual TLS. Plaintext remains the default.
+- ClickHouse native TLS is enabled per sink with `tls: true`; use the secure
+  native port (normally `9440`). `tls_ca` configures the trusted CA, while
+  `tls_cert` and `tls_key` optionally provide client credentials for mutual
+  TLS and must be supplied together. `tls_server_name` controls hostname
+  verification and defaults to the configured ClickHouse host.
+- ClickHouse credentials may be injected without putting secret values in the
+  configuration file:
+  - `username_env` / `password_env` read the named process environment variables.
+  - `username_file` / `password_file` read a mounted secret file and remove
+    trailing newline characters.
+  - Environment and file sources are mutually exclusive for each credential;
+    missing variables and unreadable files fail configuration startup.
+- Credential-injection examples are provided in
+  `benchmarking/config_credentials_env.json` and
+  `benchmarking/config_credentials_file.json`. The generic launchers
+  `benchmarking/run_vm.sh` and `benchmarking/run_bare_metal.sh` accept the
+  configuration file as their first argument, followed by additional Seastar
+  options. `CPUS` can override their default CPU range.
+- Source admission controls are configurable per source:
+  - `max_input_bytes` caps total bytes accepted on one connection (`0` disables
+    the cap; default `0`). Long-lived streams should normally leave this
+    lifetime quota disabled and rely on the protocol-specific parser limits.
+  - `max_connections` caps active connections on each shard (`0` disables the
+    cap; default `1024`); excess connections are closed immediately.
+  - `rate_limit_bytes_per_second` enables a per-shard token-bucket input limit;
+    `rate_limit_burst_bytes` optionally sets its burst size. Both rate fields
+    default to `0` (unlimited).
 - Data manipulation plugins: none yet
 
 Testing and benchmarking:

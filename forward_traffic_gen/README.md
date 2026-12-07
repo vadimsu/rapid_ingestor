@@ -24,6 +24,28 @@ fields (`field0`, `field1`, ...), each `field-size` bytes - this is the
 historical/default record shape, good for raw throughput testing where the
 receiving side doesn't care about field names or types.
 
+For routing tests, add a deterministic named status field without changing the
+default benchmark payload:
+
+```sh
+./bin/forward_traffic_gen \
+    --status-values error,ok \
+    --batches 1000
+```
+
+For a TLS listener, provide the CA used to sign the server certificate with
+`--tls-ca` (or `--trusted`). Add `--tls-cert` (or `--certificate`) and
+`--tls-key` (or `--key`) when the listener is configured for mutual TLS:
+
+```sh
+./bin/forward_traffic_gen --host 127.0.0.1 --port 24224 \
+    --tls-ca ca.crt --tls-cert client.crt --tls-key client.key
+```
+
+The values rotate by record entry index, so generated records contain
+alternating `status=error` and `status=ok` values. This option is ignored when
+`--template` is supplied.
+
 ## Schema templates (`--template`)
 
 `--template <file.json>` replaces the generic fields above with an explicit,

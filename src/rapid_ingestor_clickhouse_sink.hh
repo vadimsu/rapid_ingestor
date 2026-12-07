@@ -128,6 +128,11 @@ private:
 	seastar::sstring _dbname;
 	seastar::sstring _username;
 	seastar::sstring _password;
+	bool _tls = false;
+	seastar::sstring _tlsCa;
+	seastar::sstring _tlsCert;
+	seastar::sstring _tlsKey;
+	seastar::sstring _tlsServerName;
 	seastar::lw_shared_ptr<ClickHouseNative::ClickHouseNativeConnection> _conn;
 	std::string _payloadColumnData[2];
 	int _payloadColumnDataIdx;

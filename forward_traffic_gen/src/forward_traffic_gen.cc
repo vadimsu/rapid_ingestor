@@ -23,8 +23,10 @@
 #include <seastar/core/map_reduce.hh>
 #include <seastar/net/api.hh>
 #include <seastar/net/inet_address.hh>
+#include <seastar/net/tls.hh>
 #include <seastar/util/log.hh>
 #include <chrono>
+#include <string>
 #include <vector>
 #include "forward_msgpack_writer.hh"
 #include "forward_template_loader.hh"
@@ -54,6 +56,26 @@ seastar::socket_address make_target_address(const seastar::sstring& host, uint16
     return seastar::make_ipv4_address({addr, port});
 }
 
+std::vector<std::string> parse_status_values(const seastar::sstring& value) {
+    std::vector<std::string> values;
+    std::string input(value);
+    size_t start = 0;
+    while (start <= input.size()) {
+        auto end = input.find(',', start);
+        auto item = input.substr(start, end == std::string::npos
+            ? std::string::npos : end - start);
+        if (item.empty()) {
+            throw std::invalid_argument("--status-values must contain non-empty values");
+        }
+        values.push_back(std::move(item));
+        if (end == std::string::npos) {
+            break;
+        }
+        start = end + 1;
+    }
+    return values;
+}
+
 class Worker {
 public:
     Stats getStats() const { return _stats; }
@@ -66,12 +88,15 @@ public:
     seastar::future<> run(seastar::socket_address target, seastar::sstring tag,
                            unsigned connections, unsigned entries_per_batch,
                            std::vector<ForwardTrafficGen::FieldSpec> fields,
-                           uint64_t batches_limit, uint32_t rate_per_sec) {
+                           uint64_t batches_limit, uint32_t rate_per_sec,
+                           seastar::shared_ptr<seastar::tls::certificate_credentials> tls_credentials,
+                           seastar::sstring tls_server_name) {
         std::vector<seastar::future<>> conns;
         conns.reserve(connections);
         for (unsigned i = 0; i < connections; ++i) {
             conns.push_back(run_connection(target, tag, entries_per_batch, fields,
-                                            batches_limit, rate_per_sec));
+                                            batches_limit, rate_per_sec,
+                                            tls_credentials, tls_server_name));
         }
         co_await seastar::when_all_succeed(std::move(conns));
     }
@@ -80,10 +105,18 @@ private:
     seastar::future<> run_connection(seastar::socket_address target, seastar::sstring tag,
                                       unsigned entries_per_batch,
                                       const std::vector<ForwardTrafficGen::FieldSpec>& fields,
-                                      uint64_t batches_limit, uint32_t rate_per_sec) {
+                                      uint64_t batches_limit, uint32_t rate_per_sec,
+                                      seastar::shared_ptr<seastar::tls::certificate_credentials> tls_credentials,
+                                      const seastar::sstring& tls_server_name) {
         auto tmpl = ForwardTrafficGen::build_forward_template(tag, entries_per_batch, fields);
         try {
-            auto fd = co_await seastar::connect(target);
+            seastar::connected_socket fd;
+            if (tls_credentials) {
+                fd = co_await seastar::tls::connect(
+                    tls_credentials, target, tls_server_name);
+            } else {
+                fd = co_await seastar::connect(target);
+            }
             auto out = fd.output();
             uint64_t sent = 0;
             auto next_tick = std::chrono::steady_clock::now();
@@ -128,12 +161,28 @@ int main(int argc, char** argv) {
         ("entries-per-batch", bpo::value<unsigned>()->default_value(10), "log entries per Forward message")
         ("fields", bpo::value<unsigned>()->default_value(5), "string fields per record (ignored if --template is set)")
         ("field-size", bpo::value<unsigned>()->default_value(16), "bytes per field value, clamped to 31 (ignored if --template is set)")
+        ("status-values", bpo::value<seastar::sstring>()->default_value({}),
+            "optional comma-separated status values, e.g. error,ok; adds a named status field")
         ("template", bpo::value<seastar::sstring>()->default_value({}),
             "JSON file describing named/typed fields to generate (overrides --fields/--field-size); "
             "see forward_traffic_gen/templates/*.json for per-ClickHouse-schema-variant examples")
         ("batches", bpo::value<uint64_t>()->default_value(0), "batches per connection, 0 = unlimited")
         ("duration", bpo::value<uint32_t>()->default_value(0), "seconds to run, 0 = unlimited")
-        ("rate", bpo::value<uint32_t>()->default_value(0), "max batches/sec per connection, 0 = unlimited");
+        ("rate", bpo::value<uint32_t>()->default_value(0), "max batches/sec per connection, 0 = unlimited")
+        ("tls-ca", bpo::value<seastar::sstring>()->default_value({}),
+            "PEM CA file for TLS server verification")
+        ("trusted", bpo::value<seastar::sstring>()->default_value({}),
+            "alias for --tls-ca")
+        ("tls-cert", bpo::value<seastar::sstring>()->default_value({}),
+            "PEM client certificate for mutual TLS")
+        ("certificate", bpo::value<seastar::sstring>()->default_value({}),
+            "alias for --tls-cert")
+        ("tls-key", bpo::value<seastar::sstring>()->default_value({}),
+            "PEM client private key for mutual TLS")
+        ("key", bpo::value<seastar::sstring>()->default_value({}),
+            "alias for --tls-key")
+        ("tls-server-name", bpo::value<seastar::sstring>()->default_value("localhost"),
+            "TLS server name used for certificate verification");
 
     return app.run(argc, argv, [&app]() -> seastar::future<> {
         auto& cfg = app.configuration();
@@ -149,6 +198,31 @@ int main(int argc, char** argv) {
         auto batches = cfg["batches"].as<uint64_t>();
         auto duration = cfg["duration"].as<uint32_t>();
         auto rate = cfg["rate"].as<uint32_t>();
+        auto tls_ca = cfg["tls-ca"].as<seastar::sstring>();
+        auto tls_cert = cfg["tls-cert"].as<seastar::sstring>();
+        auto tls_key = cfg["tls-key"].as<seastar::sstring>();
+        if (tls_ca.empty()) tls_ca = cfg["trusted"].as<seastar::sstring>();
+        if (tls_cert.empty()) tls_cert = cfg["certificate"].as<seastar::sstring>();
+        if (tls_key.empty()) tls_key = cfg["key"].as<seastar::sstring>();
+        auto tls_server_name = cfg["tls-server-name"].as<seastar::sstring>();
+        seastar::shared_ptr<seastar::tls::certificate_credentials> tls_credentials;
+        if (!tls_ca.empty() || !tls_cert.empty() || !tls_key.empty()) {
+            if (tls_ca.empty()) {
+                throw std::invalid_argument("--tls-ca is required when TLS is enabled");
+            }
+            if (tls_cert.empty() != tls_key.empty()) {
+                throw std::invalid_argument(
+                    "--tls-cert and --tls-key must be provided together");
+            }
+            tls_credentials = seastar::make_shared<
+                seastar::tls::certificate_credentials>();
+            co_await tls_credentials->set_x509_trust_file(
+                tls_ca, seastar::tls::x509_crt_format::PEM);
+            if (!tls_cert.empty()) {
+                co_await tls_credentials->set_x509_key_file(
+                    tls_cert, tls_key, seastar::tls::x509_crt_format::PEM);
+            }
+        }
 
         std::vector<ForwardTrafficGen::FieldSpec> field_specs;
         if (!template_path.empty()) {
@@ -161,6 +235,14 @@ int main(int argc, char** argv) {
                 std::string(template_path), field_specs.size(), tag);
         } else {
             field_specs = ForwardTrafficGen::make_generic_fields(fields, field_size);
+            auto status_values = cfg["status-values"].as<seastar::sstring>();
+            if (!status_values.empty()) {
+                ForwardTrafficGen::FieldSpec status;
+                status.name = "status";
+                status.type = ForwardTrafficGen::FieldSpec::Type::String;
+                status.values = parse_status_values(status_values);
+                field_specs.push_back(std::move(status));
+            }
         }
 
         auto target = make_target_address(host, port, unix_path);
@@ -180,7 +262,8 @@ int main(int argc, char** argv) {
         stats_timer.arm_periodic(std::chrono::seconds(1));
 
         auto run_fut = workers->invoke_on_all(&Worker::run, target, tag, connections,
-                                               entries_per_batch, field_specs, batches, rate);
+                                               entries_per_batch, field_specs, batches, rate,
+                                               tls_credentials, tls_server_name);
 
         if (duration > 0) {
             co_await seastar::sleep(std::chrono::seconds(duration));

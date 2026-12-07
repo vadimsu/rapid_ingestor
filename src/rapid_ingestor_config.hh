@@ -4,8 +4,12 @@
 #include <cctype>
 #include <cstdint>
 #include <exception>
+#include <cstdlib>
+#include <fstream>
 #include <functional>
 #include <numeric>
+#include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -19,6 +23,16 @@ namespace fs = std::filesystem;
 namespace RapidIngestor{
 	enum class PipelineFilterValueKind : uint8_t { String, Integer, Boolean };
 
+	struct PipelineRouteRule {
+		seastar::sstring name;
+		seastar::sstring tag;
+		seastar::sstring field;
+		seastar::sstring equals;
+		int64_t integer = 0;
+		bool boolean = false;
+		PipelineFilterValueKind kind = PipelineFilterValueKind::String;
+	};
+
 	struct PipelineComponent {
 		seastar::sstring id;
 		seastar::sstring type;
@@ -29,6 +43,9 @@ namespace RapidIngestor{
 		bool filter_boolean = false;
 		PipelineFilterValueKind filter_kind = PipelineFilterValueKind::String;
 		std::vector<std::pair<seastar::sstring, seastar::sstring>> output_ports;
+		std::vector<PipelineRouteRule> route_rules;
+		nlohmann::json plugin_config;
+		bool is_sink = false;
 	};
 
 	class PipelineGraph {
@@ -68,7 +85,7 @@ namespace RapidIngestor{
 								auto source_id = input.substr(0, separator);
 								auto source_it = _by_id.find(source_id);
 								if (source_it != _by_id.end() &&
-									_components[source_it->second].type != "clickhouse") {
+									!_components[source_it->second].is_sink) {
 									continue;
 								}
 							}
@@ -78,7 +95,7 @@ namespace RapidIngestor{
 								"component '{}' references unknown input '{}'",
 								_components[index].id, input));
 						}
-						if (_components[it->second].type == "clickhouse") {
+						if (_components[it->second].is_sink) {
 							throw std::invalid_argument(fmt::format(
 								"component '{}' cannot use sink '{}' as an input",
 								_components[index].id, input));
@@ -112,6 +129,10 @@ namespace RapidIngestor{
 		seastar::sstring cert;
 		seastar::sstring trusted;
 		uint16_t port;
+		size_t max_input_bytes = 0;
+		size_t max_connections = 1024;
+		size_t rate_limit_bytes_per_second = 0;
+		size_t rate_limit_burst_bytes = 0;
 	};
 	class Sources {
 		public:
@@ -120,9 +141,9 @@ namespace RapidIngestor{
 
 			Sources(){fmt::print("_source {}\n",_sources.size());}
 			~Sources(){fmt::print("{} {}\n",__func__,__LINE__);}
-			void addSource(const seastar::sstring& protocol, const seastar::sstring& ipaddr, const seastar::sstring& key, const seastar::sstring& cert, const seastar::sstring& trusted, uint16_t port, const seastar::sstring& id = {}){
+			void addSource(const seastar::sstring& protocol, const seastar::sstring& ipaddr, const seastar::sstring& key, const seastar::sstring& cert, const seastar::sstring& trusted, uint16_t port, const seastar::sstring& id = {}, size_t max_input_bytes = 0, size_t max_connections = 1024, size_t rate_limit_bytes_per_second = 0, size_t rate_limit_burst_bytes = 0){
 				fmt::print("_source {}\n",_sources.size());
-				_sources.push_back(Source{id: id, protocol: protocol, ipaddr: ipaddr, key: key, cert: cert, trusted: trusted, port: port});
+				_sources.push_back(Source{id: id, protocol: protocol, ipaddr: ipaddr, key: key, cert: cert, trusted: trusted, port: port, max_input_bytes: max_input_bytes, max_connections: max_connections, rate_limit_bytes_per_second: rate_limit_bytes_per_second, rate_limit_burst_bytes: rate_limit_burst_bytes});
 				fmt::print("_source {}\n",_sources.size());
 			}
 
@@ -166,6 +187,11 @@ namespace RapidIngestor{
 		seastar::sstring dbname = "default";
 		seastar::sstring username = "default";
 		seastar::sstring password;
+		bool tls = false;
+		seastar::sstring tls_ca;
+		seastar::sstring tls_cert;
+		seastar::sstring tls_key;
+		seastar::sstring tls_server_name;
 		size_t max_batch_bytes = 10ull * 1024 * 1024;
 		size_t backpressure_pause_bytes = 8ull * 1024 * 1024;
 		size_t backpressure_resume_bytes = 4ull * 1024 * 1024;
@@ -180,6 +206,17 @@ namespace RapidIngestor{
 		// this schema, one wire column is produced per entry below instead of
 		// a single serialized `target_column`.
 		std::vector<SinkColumn> columns;
+	};
+	struct InternalMetricsSource {
+		uint32_t collection_interval = 15;
+		std::vector<seastar::sstring> include;
+		std::vector<seastar::sstring> exclude;
+		seastar::sstring shard_label = "shard";
+	};
+	struct PrometheusExporterSink {
+		seastar::sstring address = "127.0.0.1";
+		uint16_t port = 9090;
+		seastar::sstring path = "/metrics";
 	};
 	class Sinks{
 		public:
@@ -241,6 +278,12 @@ namespace RapidIngestor{
 			const Sources& getSources(){ return _sources; }
 			const Sinks& getSinks() { return _sinks; }	
 			const PipelineGraph& getPipeline() const { return _pipeline; }
+			const InternalMetricsSource* getInternalMetricsSource() const {
+				return _internal_metrics_source ? &_internal_metrics_source.value() : nullptr;
+			}
+			const PrometheusExporterSink* getPrometheusExporterSink() const {
+				return _prometheus_exporter_sink ? &_prometheus_exporter_sink.value() : nullptr;
+			}
 		private:
 		        	static std::string string_value(
 		        		const nlohmann::json& object, const char* key, std::string fallback = {}) {
@@ -254,6 +297,53 @@ namespace RapidIngestor{
 		        		}
 		        		return it->get<std::string>();
 		        	}
+
+                static std::string credential_value(
+                        const nlohmann::json& object,
+                        const char* env_key, const char* file_key,
+                        std::string direct) {
+                        auto env = string_value(object, env_key);
+                        auto file = string_value(object, file_key);
+                        if (!env.empty() && !file.empty()) {
+                                throw std::invalid_argument(fmt::format(
+                                        "credential fields '{}' and '{}' are mutually exclusive",
+                                        env_key, file_key));
+                        }
+                        if (!env.empty()) {
+                                const char* value = std::getenv(env.c_str());
+                                if (!value) {
+                                        throw std::invalid_argument(fmt::format(
+                                                "credential environment variable '{}' is not set",
+                                                env));
+                                }
+                                return value;
+                        }
+                        if (!file.empty()) {
+                                std::ifstream input(file);
+                                if (!input) {
+                                        throw std::invalid_argument(fmt::format(
+                                                "credential file '{}' cannot be opened", file));
+                                }
+                                std::string value((std::istreambuf_iterator<char>(input)),
+                                        std::istreambuf_iterator<char>());
+                                while (!value.empty() &&
+                                        (value.back() == '\n' || value.back() == '\r')) {
+                                        value.pop_back();
+                                }
+                                return value;
+                        }
+                        return direct;
+                }
+
+                static void resolve_credentials(
+                        const nlohmann::json& object, Sink& sink) {
+                        sink.username = credential_value(
+                                object, "username_env", "username_file",
+                                sink.username);
+                        sink.password = credential_value(
+                                object, "password_env", "password_file",
+                                sink.password);
+                }
 
 		        	static uint16_t port_value(const nlohmann::json& object, const char* key,
 		        		uint16_t fallback = 0) {
@@ -334,6 +424,7 @@ namespace RapidIngestor{
 		        		if (it == object.end()) {
 		        			return ports;
 		        		}
+
 		        		if (!it->is_object()) {
 		        			throw std::invalid_argument("source 'ports' must be an object");
 		        		}
@@ -348,6 +439,48 @@ namespace RapidIngestor{
 		        		return ports;
 		        	}
 
+		        	static PipelineRouteRule route_rule_value(
+		        		const std::string& name, const nlohmann::json& value) {
+		        		if (!value.is_object()) {
+		        			throw std::invalid_argument(fmt::format(
+		        				"route '{}' must be an object", name));
+		        		}
+		        		auto condition = value.find("condition");
+		        		const auto& predicate =
+		        			condition != value.end() ? *condition : value;
+		        		if (!predicate.is_object()) {
+		        			throw std::invalid_argument(fmt::format(
+		        				"route '{}' condition must be an object", name));
+		        		}
+		        		auto field = string_value(predicate, "field");
+		        		if (field.empty()) {
+		        			throw std::invalid_argument(fmt::format(
+		        				"route '{}' requires field", name));
+		        		}
+		        		auto equals = predicate.find("equals");
+		        		if (equals == predicate.end()) {
+		        			throw std::invalid_argument(fmt::format(
+		        				"route '{}' requires equals", name));
+		        		}
+		        		PipelineRouteRule rule;
+		        		rule.name = name;
+		        		rule.field = field;
+		        		if (equals->is_string()) {
+		        			rule.equals = equals->get<std::string>();
+		        		} else if (equals->is_number_integer()) {
+		        			rule.kind = PipelineFilterValueKind::Integer;
+		        			rule.integer = equals->get<int64_t>();
+		        		} else if (equals->is_boolean()) {
+		        			rule.kind = PipelineFilterValueKind::Boolean;
+		        			rule.boolean = equals->get<bool>();
+		        		} else {
+		        			throw std::invalid_argument(fmt::format(
+		        				"route '{}' equals must be a string, integer, or boolean",
+		        				name));
+		        		}
+		        		return rule;
+		        	}
+
 		        	void process_pipeline_sources(const nlohmann::json& sources) {
 		        		if (!sources.is_object()) {
 		        			throw std::invalid_argument("named 'sources' must be an object");
@@ -358,8 +491,71 @@ namespace RapidIngestor{
 		        					"source '{}' must be an object", id));
 		        			}
 		        			auto type = string_value(value, "type");
+					if (type == "internal_metrics") {
+						if (_internal_metrics_source) {
+							throw std::invalid_argument(
+								"configuration permits exactly one internal_metrics source");
+						}
+						InternalMetricsSource metrics;
+						auto interval = value.find("collection_interval");
+						if (interval != value.end()) {
+							if (!interval->is_number_unsigned() &&
+								!interval->is_number_integer()) {
+								throw std::invalid_argument(
+									"internal_metrics collection_interval must be a positive integer");
+							}
+							auto seconds = interval->get<int64_t>();
+							if (seconds <= 0 ||
+								seconds > std::numeric_limits<uint32_t>::max()) {
+								throw std::invalid_argument(
+									"internal_metrics collection_interval must be positive");
+							}
+							metrics.collection_interval = static_cast<uint32_t>(seconds);
+						}
+						auto parse_names = [&](const char* key,
+							std::vector<seastar::sstring>& target) {
+							auto names = value.find(key);
+							if (names == value.end()) return;
+							if (!names->is_array()) {
+								throw std::invalid_argument(fmt::format(
+									"internal_metrics '{}' must be an array", key));
+							}
+							for (const auto& name : *names) {
+								if (!name.is_string() ||
+									name.get<std::string>().empty()) {
+									throw std::invalid_argument(fmt::format(
+										"internal_metrics '{}' entries must be non-empty strings", key));
+								}
+								target.emplace_back(name.get<std::string>());
+							}
+						};
+						parse_names("include", metrics.include);
+						parse_names("exclude", metrics.exclude);
+						metrics.shard_label = string_value(
+							value, "shard_label", metrics.shard_label);
+						if (metrics.shard_label.empty()) {
+							throw std::invalid_argument(
+								"internal_metrics shard_label must not be empty");
+						}
+						_internal_metrics_source = std::move(metrics);
+						continue;
+					}
 		        			auto protocol = string_value(value, "protocol", type);
 		        			std::transform(protocol.begin(), protocol.end(), protocol.begin(), ::tolower);
+                        auto transport = string_value(value, "transport", "tcp");
+                        std::transform(transport.begin(), transport.end(),
+                                transport.begin(), ::tolower);
+                        if (transport != "tcp" && transport != "tls") {
+                                throw std::invalid_argument(fmt::format(
+                                        "source '{}' has unsupported transport '{}'",
+                                        id, transport));
+                        }
+                        if (protocol == "tls") {
+                                protocol = string_value(
+                                        value, "payload_protocol", "forward");
+                                std::transform(protocol.begin(), protocol.end(),
+                                        protocol.begin(), ::tolower);
+                        }
 		        			if (protocol == "opentelemetry" || protocol == "otel") {
 		        				protocol = "otel";
 		        				type = "opentelemetry";
@@ -370,15 +566,33 @@ namespace RapidIngestor{
 		        				throw std::invalid_argument(fmt::format(
 		        					"source '{}' has unsupported protocol '{}'", id, protocol));
 		        			}
+                        auto key = string_value(value, "key");
+                        auto cert = string_value(value, "certificate");
+                        auto trusted = string_value(value, "trusted");
+                        if (transport == "tls" &&
+                                (key.empty() || cert.empty())) {
+                                throw std::invalid_argument(fmt::format(
+                                        "TLS source '{}' requires certificate and key",
+                                        id));
+                        }
 		        			auto address = address_value(value, protocol == "otel" ? "grpc" : "tcp");
-		        			_sources.addSource(protocol, address.first, string_value(value, "key"),
-		        				string_value(value, "certificate"), string_value(value, "trusted"),
-		        				address.second, id);
+                        auto max_input_bytes = value.value("max_input_bytes",
+                                size_t(0));
+                        auto max_connections = value.value("max_connections",
+                                size_t(1024));
+                        auto rate_limit = value.value("rate_limit_bytes_per_second",
+                                size_t(0));
+                        auto rate_burst = value.value("rate_limit_burst_bytes",
+                                size_t(0));
+                        _sources.addSource(protocol, address.first, key, cert, trusted,
+                                address.second, id, max_input_bytes, max_connections,
+                                rate_limit, rate_burst);
 		        			// Store the canonical runtime protocol in the graph. The
 		        			// user-facing aliases (fluent_forward, fluent, tcp, etc.)
 		        			// are normalized above.
 		        			PipelineComponent component{id, protocol, {}};
 		        			component.output_ports = output_ports_value(value);
+                        component.plugin_config = value;
 		        			_pipeline.add(std::move(component));
 		        		}
 		        	}
@@ -407,6 +621,14 @@ namespace RapidIngestor{
 		        		sink.username = string_value(value, "username",
 		        			string_value(value, "user", sink.username));
 		        		sink.password = string_value(value, "password", sink.password);
+                                resolve_credentials(value, sink);
+                                sink.tls = value.value("tls", sink.tls);
+                                sink.tls_ca = string_value(value, "tls_ca",
+                                        string_value(value, "ca", sink.tls_ca));
+                                sink.tls_cert = string_value(value, "tls_cert", sink.tls_cert);
+                                sink.tls_key = string_value(value, "tls_key", sink.tls_key);
+                                sink.tls_server_name = string_value(
+                                        value, "tls_server_name", sink.tls_server_name);
 		        		sink.max_batch_bytes = value.value("max_batch_bytes", sink.max_batch_bytes);
 		        		sink.backpressure_pause_bytes =
 		        			value.value("backpressure_pause_bytes", sink.backpressure_pause_bytes);
@@ -420,20 +642,52 @@ namespace RapidIngestor{
 		        			throw std::invalid_argument("named 'sinks' must be an object");
 		        		}
 		        		for (const auto& [id, value] : sinks.items()) {
-		        			auto sink = parse_named_sink(id, value);
-		        			if (sink.database_type != "clickhouse") {
-		        				throw std::invalid_argument(fmt::format(
-		        					"sink '{}' has unsupported type '{}'", id, sink.database_type));
-		        			}
-		        			if (sink.inputs.empty()) {
-		        				throw std::invalid_argument(fmt::format(
-		        					"sink '{}' must have at least one input", id));
-		        			}
-		        			_sinks.addSink(sink);
-		        			_pipeline.add({id, string_value(value, "type", "clickhouse"),
-		        				sink.inputs});
-		        		}
-		        	}
+					auto type = string_value(value, "type");
+					if (type == "prometheus_exporter") {
+						if (_prometheus_exporter_sink) {
+							throw std::invalid_argument(
+								"configuration permits exactly one prometheus_exporter sink");
+						}
+						PrometheusExporterSink exporter;
+						exporter.address = string_value(
+							value, "address", exporter.address);
+						if (exporter.address.empty()) {
+							throw std::invalid_argument(
+								"prometheus_exporter address must not be empty");
+						}
+						exporter.port = port_value(value, "port", exporter.port);
+						if (exporter.port == 0) {
+							throw std::invalid_argument(
+								"prometheus_exporter port must be positive");
+						}
+						exporter.path = string_value(
+							value, "path", exporter.path);
+						if (exporter.path.empty() || exporter.path.front() != '/') {
+							throw std::invalid_argument(
+								"prometheus_exporter path must start with '/'");
+						}
+						_prometheus_exporter_sink = std::move(exporter);
+						continue;
+					}
+					auto sink = parse_named_sink(id, value);
+					if (sink.inputs.empty()) {
+						throw std::invalid_argument(fmt::format(
+							"sink '{}' must have at least one input", id));
+					}
+					_sinks.addSink(sink);
+PipelineComponent component{
+id, string_value(value, "type", "clickhouse"),
+sink.inputs};
+component.plugin_config = value;
+component.is_sink = true;
+_pipeline.add(std::move(component));
+				}
+				if (static_cast<bool>(_internal_metrics_source) !=
+	static_cast<bool>(_prometheus_exporter_sink)) {
+throw std::invalid_argument(
+	"internal_metrics and prometheus_exporter must be configured together");
+				}
+			}
 
 		        	void process_pipeline_transforms(const nlohmann::json& transforms) {
 		        		if (!transforms.is_object()) {
@@ -449,12 +703,23 @@ namespace RapidIngestor{
 		        				throw std::invalid_argument(fmt::format(
 		        					"transform '{}' must have a type", id));
 		        			}
-		        			if (type != "filter" && type != "remap" && type != "route" &&
-		        				type != "rename") {
-		        				throw std::invalid_argument(fmt::format(
-		        					"transform '{}' has unsupported type '{}'", id, type));
-		        			}
 		        			PipelineComponent component{id, type, inputs_value(value)};
+                        component.plugin_config = value;
+		        			if (type == "route") {
+		        				auto routes = value.find("routes");
+		        				if (routes == value.end() || !routes->is_object() ||
+		        					routes->empty()) {
+		        					throw std::invalid_argument(fmt::format(
+		        						"route '{}' requires a non-empty routes object", id));
+		        				}
+		        				for (const auto& [name, route] : routes->items()) {
+		        						auto rule = route_rule_value(name, route);
+		        						rule.tag = fmt::format("route.{}", name);
+		        						component.route_rules.push_back(std::move(rule));
+		        					component.output_ports.emplace_back(
+		        						name, fmt::format("route.{}", name));
+		        				}
+		        			}
 		        			if (type == "filter") {
 		        				auto condition = value.find("condition");
 		        				if (condition == value.end() || !condition->is_object()) {
@@ -534,8 +799,18 @@ namespace RapidIngestor{
 							port = port.substr(1, port.size() - 2);
 						}
 					}
-					fmt::print("Source protocol {} ip {} key {} cert {} trusted {} port {} path {}\n",protocol, ipaddr, key,cert,trusted,port,path);
-					_sources.addSource(protocol, ipaddr != "" ? ipaddr : path, key, cert, trusted, std::stoi(port));
+						auto max_input_bytes = it->value("max_input_bytes",
+							size_t(0));
+						auto max_connections = it->value("max_connections",
+							size_t(1024));
+						auto rate_limit = it->value(
+							"rate_limit_bytes_per_second", size_t(0));
+						auto rate_burst = it->value(
+							"rate_limit_burst_bytes", size_t(0));
+						fmt::print("Source protocol {} ip {} key {} cert {} trusted {} port {} path {}\n",protocol, ipaddr, key,cert,trusted,port,path);
+						_sources.addSource(protocol, ipaddr != "" ? ipaddr : path, key,
+							cert, trusted, std::stoi(port), {},
+							max_input_bytes, max_connections, rate_limit, rate_burst);
 			                /*for (unsigned core = 0; core < smp::count; core++) {
                 		        	(void)loggingController<AppFlavor...>->invoke_on(core, &LoggingController<AppFlavor...>::setEventEnabled, *ev, enabled);
 	                		}*/
@@ -609,6 +884,31 @@ namespace RapidIngestor{
 						std::string password = to_string(*password_it);
 						sink.password = password.substr(1, password.size() - 2);
 					}
+					auto tls_it = it->find("tls");
+					if (tls_it != it->end()){
+						sink.tls = tls_it->get<bool>();
+					}
+					auto tls_ca_it = it->find("tls_ca");
+					if (tls_ca_it != it->end()){
+						std::string tls_ca = to_string(*tls_ca_it);
+						sink.tls_ca = tls_ca.substr(1, tls_ca.size() - 2);
+					}
+					auto tls_cert_it = it->find("tls_cert");
+					if (tls_cert_it != it->end()){
+						std::string tls_cert = to_string(*tls_cert_it);
+						sink.tls_cert = tls_cert.substr(1, tls_cert.size() - 2);
+					}
+					auto tls_key_it = it->find("tls_key");
+					if (tls_key_it != it->end()){
+						std::string tls_key = to_string(*tls_key_it);
+						sink.tls_key = tls_key.substr(1, tls_key.size() - 2);
+					}
+					auto tls_server_name_it = it->find("tls_server_name");
+					if (tls_server_name_it != it->end()){
+						std::string tls_server_name = to_string(*tls_server_name_it);
+						sink.tls_server_name =
+							tls_server_name.substr(1, tls_server_name.size() - 2);
+					}
 					auto max_batch_bytes_it = it->find("max_batch_bytes");
 					if (max_batch_bytes_it != it->end()){
 						sink.max_batch_bytes = max_batch_bytes_it->get<size_t>();
@@ -653,6 +953,7 @@ namespace RapidIngestor{
 					}
 
 					fmt::print("Sink DB type {} table {} connection {} mode {} host {} port {} target_column {} encoding {} columns {} max_batch_bytes {} backpressure_pause_bytes {} backpressure_resume_bytes {}\n",db_type, db_table,db_connection, sink.mode, sink.host, sink.port, sink.target_column, sink.encoding, sink.columns.size(), sink.max_batch_bytes, sink.backpressure_pause_bytes, sink.backpressure_resume_bytes);
+					resolve_credentials(*it, sink);
 					_sinks.addSink(sink);
 			                /*for (unsigned core = 0; core < smp::count; core++) {
                 		        	(void)loggingController<AppFlavor...>->invoke_on(core, &LoggingController<AppFlavor...>::setEventEnabled, *ev, enabled);
@@ -684,10 +985,13 @@ namespace RapidIngestor{
 					}
 					for (size_t i = 0; i < _sinks.size(); ++i) {
 						_sinks[i].id = fmt::format("sink_{}", i);
-						_pipeline.add({fmt::format("sink_{}", i), _sinks[i].database_type,
+						PipelineComponent component{
+							fmt::format("sink_{}", i), _sinks[i].database_type,
 							i == 0 ? std::vector<seastar::sstring>{
 								fmt::format("source_{}", std::min(i, _sources.size() - 1))} :
-								std::vector<seastar::sstring>{}});
+								std::vector<seastar::sstring>{}};
+						component.is_sink = true;
+						_pipeline.add(std::move(component));
 					}
 				}
 				_pipeline.validate();
@@ -696,5 +1000,7 @@ namespace RapidIngestor{
 			Sources _sources;
 			Sinks _sinks;
 			PipelineGraph _pipeline;
+			std::optional<InternalMetricsSource> _internal_metrics_source;
+			std::optional<PrometheusExporterSink> _prometheus_exporter_sink;
 	};
 }
