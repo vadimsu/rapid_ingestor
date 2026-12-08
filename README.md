@@ -35,6 +35,25 @@ cmake --build otel_traffic_gen
 python3 tests/system_test.py
 ```
 
+The sustained Forward load phase defaults to 10,000 records. Use
+`--records N` for a finite load, or `--duration N` to run it for `N` seconds;
+these options are mutually exclusive. The duration mode is useful for
+observing collector liveness, counters, and memory behavior during a longer
+run:
+
+```sh
+python3 tests/system_test.py --records 100000
+python3 tests/system_test.py --duration 300
+```
+
+Finite loads have a 600-second subprocess timeout by default. Increase or
+decrease it with `--load-timeout N`, for example when running one million
+records:
+
+```sh
+python3 tests/system_test.py --records 1000000 --load-timeout 1800
+```
+
 The test uses unique temporary ClickHouse table names and removes them after
 the run. Use `--keep-clickhouse-tables` to retain the tables and inspect the
 inserted rows after completion; the exact names are printed at startup and in
