@@ -19,12 +19,21 @@ import tempfile
 import time
 import urllib.request
 from pathlib import Path
+import signal
 
+tables = dict()
+database = None
+
+def signal_handler(signum, frame):
+    sig_name = signal.Signals(signum).name
+    clickhouse(["--query", "\n".join(
+                f"DROP TABLE IF EXISTS {database}.{table};" for table in tables.values())])
+    sys.exit(128 + signum)
 
 ROOT = Path(__file__).resolve().parents[1]
 SEASTAR_OPTIONS = [
-    "--smp",
-    "1",
+    "--cpus",
+    "0-7",
     "--memory",
     "512M",
     "--overprovisioned",
@@ -188,9 +197,12 @@ def collector_config(directory: Path, ca: Path, server_crt: Path,
                 "username": os.environ.get("CLICKHOUSE_USER", "default"),
                 "password": os.environ.get("CLICKHOUSE_PASSWORD", "default"),
                 "target_column": "payload",
-                "max_batch_bytes": 4096,
-                "backpressure_pause_bytes": 8192,
-                "backpressure_resume_bytes": 4096,
+                "max_batch_rows":1000000,
+                "max_batch_bytes":10485760,
+                "backpressure_pause_rows":1000000,
+                "backpressure_resume_rows":400000,
+                "backpressure_pause_bytes":209715200,
+                "backpressure_resume_bytes":104857600
             },
             "forward_error": {
                 "type": "clickhouse",
@@ -202,9 +214,12 @@ def collector_config(directory: Path, ca: Path, server_crt: Path,
                 "username": os.environ.get("CLICKHOUSE_USER", "default"),
                 "password": os.environ.get("CLICKHOUSE_PASSWORD", "default"),
                 "target_column": "payload",
-                "max_batch_bytes": 4096,
-                "backpressure_pause_bytes": 8192,
-                "backpressure_resume_bytes": 4096,
+                "max_batch_rows":1000000,
+                "max_batch_bytes":10485760,
+                "backpressure_pause_rows":1000000,
+                "backpressure_resume_rows":400000,
+                "backpressure_pause_bytes":209715200,
+                "backpressure_resume_bytes":104857600
             },
             "otel": {
                 "type": "clickhouse",
@@ -218,9 +233,12 @@ def collector_config(directory: Path, ca: Path, server_crt: Path,
                 "username": os.environ.get("CLICKHOUSE_USER", "default"),
                 "password": os.environ.get("CLICKHOUSE_PASSWORD", "default"),
                 "target_column": "payload",
-                "max_batch_bytes": 4096,
-                "backpressure_pause_bytes": 8192,
-                "backpressure_resume_bytes": 4096,
+                "max_batch_rows":1000000,
+                "max_batch_bytes":10485760,
+                "backpressure_pause_rows":1000000,
+                "backpressure_resume_rows":400000,
+                "backpressure_pause_bytes":209715200,
+                "backpressure_resume_bytes":104857600
             },
             "prometheus": {
                 "type": "prometheus_exporter",
@@ -238,7 +256,8 @@ def collector_config(directory: Path, ca: Path, server_crt: Path,
 
 def wait_for_port(port: int, process: subprocess.Popen[str], log) -> None:
     deadline = time.monotonic() + 20
-    while time.monotonic() < deadline:
+#    while time.monotonic() < deadline:
+    while True:
         if process.poll() is not None:
             raise RuntimeError("collector exited during startup")
         try:
@@ -294,6 +313,9 @@ def print_final_report(log, metrics: str, database: str,
 
 
 def main() -> None:
+    global tables
+    global database
+    signal.signal(signal.SIGTERM, signal_handler)
     parser = argparse.ArgumentParser()
     parser.add_argument("--collector", type=Path,
                         default=ROOT / "build/bin/rapid_ingestor")
@@ -398,8 +420,9 @@ def main() -> None:
                 collector_command = ["stdbuf", "-oL", "-eL", *collector_command]
             collector = subprocess.Popen(
                 collector_command,
-                stdout=log, stderr=subprocess.STDOUT, text=True,
+                stdout=log, stderr=subprocess.DEVNULL, text=True,
             )
+            print('collector is now running')
             try:
                 for port in ports.values():
                     wait_for_port(port, collector, log)
@@ -411,12 +434,12 @@ def main() -> None:
                      "--tls-ca", str(ca), "--tls-cert", str(client_crt),
                      "--tls-key", str(client_key), "--entries-per-batch", "10",
                      "--batches", "20", *SEASTAR_OPTIONS])
-                for signal in ("traces", "metrics", "logs"):
+                for signl in ("traces", "metrics", "logs"):
                     run([str(args.otel_generator), "--host", "127.0.0.1",
-                         "--port", str(ports["otel_plain"]), "--signal", signal,
+                         "--port", str(ports["otel_plain"]), "--signal", signl,
                          "--batches", "5", *SEASTAR_OPTIONS])
                     run([str(args.otel_generator), "--host", "127.0.0.1",
-                         "--port", str(ports["otel_tls"]), "--signal", signal,
+                         "--port", str(ports["otel_tls"]), "--signal", signl,
                          "--tls-ca", str(ca), "--tls-cert", str(client_crt),
                          "--tls-key", str(client_key), "--batches", "5",
                          *SEASTAR_OPTIONS])
@@ -491,4 +514,9 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\nCaught Ctrl+C! Cleaning up and exiting...")
+        clickhouse(["--query", "\n".join(
+                f"DROP TABLE IF EXISTS {database}.{table};" for table in tables.values())])
