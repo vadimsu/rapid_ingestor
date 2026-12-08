@@ -11,4 +11,5 @@ ulimit -n 65535
     --trusted ../benchmarking/mtls_ca.crt \
     --certificate ../benchmarking/mtls_client.crt \
     --key ../benchmarking/mtls_client.key \
+    --cpus 10-11
     "$@"

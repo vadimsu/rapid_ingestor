@@ -6,6 +6,7 @@
 #include <seastar/core/seastar.hh>
 #include <seastar/core/when_all.hh>
 #include <seastar/http/httpd.hh>
+#include <cstdio>
 #include "rapid_ingestor_config.hh"
 #include "rapid_ingestor_tcp_af_helper.hh"
 #include "rapid_ingestor_unix_af_helper.hh"
@@ -25,6 +26,10 @@ seastar::future<RapidIngestor::RapidIngestorStats> get_all_stats(seastar::sharde
 }
 
 int main(int argc, char **argv){
+	// Startup diagnostics must remain visible when stdout is redirected by a
+	// supervisor or the system-test harness.
+	std::setvbuf(stdout, nullptr, _IONBF, 0);
+	std::setvbuf(stderr, nullptr, _IONBF, 0);
 	seastar::app_template app;
         app.add_options()
                         ("config", bpo::value<seastar::sstring>()->default_value({}), "path to config file");
@@ -75,7 +80,7 @@ int main(int argc, char **argv){
 					const seastar::sstring source_id = src->id.empty()
 						? seastar::sstring(fmt::format("source_{}", source_index)) : src->id;
 					++source_index;
-					fmt::print(
+					fmt::print(stderr,
 						"created listener {}:{} protocol={} tls={} certificate={} key={} trusted={}\n",
 						src->ipaddr, src->port, src->protocol,
 						!src->cert.empty() || !src->key.empty() || !src->trusted.empty(),
@@ -88,9 +93,11 @@ int main(int argc, char **argv){
 					statsTimers[statsTimers.size()-1].set_callback([listener, source=*src]{
 						get_all_stats(listener).then([source](RapidIngestor::RapidIngestorStats stats){
 							gMessagesProcessed += stats;
-							fmt::print("Listener {}:{} ({}) Total messages {} bytes {} rows inserted {} unparsed {} fatal errors {}\n",
+							fmt::print("Listener {}:{} ({}) Messages parsed {} bytes processed {} "
+								"rows inserted {} pending bytes {} fatal errors {}\n",
 								source.ipaddr, source.port, source.protocol, stats.messagesParsed,
-								stats.bytesProcessed, stats.rowsInserted, stats.unparsedBufferSize,stats.fatalErrors);
+								stats.bytesProcessed, stats.rowsInserted,
+								stats.unparsedBufferSize, stats.fatalErrors);
 						});
 					});
 					statsTimers[statsTimers.size()-1].arm_periodic(std::chrono::seconds(1));
@@ -101,6 +108,7 @@ int main(int argc, char **argv){
 						return listener->invoke_on_all(
 							[sink_configs = std::move(sink_configs),
 							 pipeline = std::move(pipeline), source, source_id,
+							 config,
 							 metrics_source = config->getInternalMetricsSource()]
 							(RapidIngestor::Listener& local_listener) mutable {
 							return local_listener.listen(
@@ -113,14 +121,25 @@ int main(int argc, char **argv){
 								metrics_source);
 							}).handle_exception(
 							[source](std::exception_ptr ep) {
-							fmt::print(stderr,
-								"listener startup failed for {}:{} protocol={} "
-								"certificate={} key={} trusted={}\n",
-								source.ipaddr, source.port, source.protocol,
-								source.cert.empty() ? "<none>" : source.cert,
-								source.key.empty() ? "<none>" : source.key,
-								source.trusted.empty() ? "<none>" : source.trusted);
-							return seastar::make_exception_future<>(ep);
+							try {
+								std::rethrow_exception(ep);
+							} catch (const std::exception& e) {
+								fmt::print(stderr,
+									"listener startup failed for {}:{} protocol={} "
+									"certificate={} key={} trusted={}: {}\n",
+									source.ipaddr, source.port, source.protocol,
+									source.cert.empty() ? "<none>" : source.cert,
+									source.key.empty() ? "<none>" : source.key,
+									source.trusted.empty() ? "<none>" : source.trusted,
+									e.what());
+							} catch (...) {
+								fmt::print(stderr,
+									"listener startup failed for {}:{} protocol={} "
+									"with a non-standard exception\n",
+									source.ipaddr, source.port, source.protocol);
+							}
+							seastar::engine().exit(1);
+							return seastar::make_ready_future<>();
 						});
 					});
 					futs.push_back(std::move(fut));

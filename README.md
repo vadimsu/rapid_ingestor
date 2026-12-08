@@ -12,6 +12,80 @@ After building `rapid_ingestor` and `otel_traffic_gen` in `build/`, run
 `python3 tests/otel_integration_test.py` to test traces, metrics, logs,
 connection cleanup, and failure handling without a ClickHouse server.
 
+## End-to-end system test
+
+The full correctness/liveness system test requires a running ClickHouse
+server, `clickhouse-client`, `openssl`, and both traffic generators. It
+creates temporary mTLS credentials and tables, then exercises:
+
+- Forward and OTLP ingestion, including traces, metrics, and logs
+- Plain and mutual-TLS listeners
+- Conditional Forward routing into separate ClickHouse tables
+- Prometheus metrics export
+- Small sink buffers and backpressure limits
+- Collector liveness while traffic is flowing
+
+It intentionally does not measure throughput and is not registered with
+CTest:
+
+```sh
+cmake --build build --target rapid_ingestor
+cmake --build forward_traffic_gen
+cmake --build otel_traffic_gen
+python3 tests/system_test.py
+```
+
+The sustained Forward load phase defaults to 10,000 records. Use
+`--records N` for a finite load, or `--duration N` to run it for `N` seconds;
+these options are mutually exclusive. The duration mode is useful for
+observing collector liveness, counters, and memory behavior during a longer
+run:
+
+```sh
+python3 tests/system_test.py --records 100000
+python3 tests/system_test.py --duration 300
+```
+
+During the sustained phase, plain Forward, TLS Forward, plain OTLP, and TLS
+OTLP traffic generators run concurrently. This keeps all listener paths
+active while backpressure and ClickHouse delivery are exercised.
+
+Finite loads have a 600-second subprocess timeout by default. Increase or
+decrease it with `--load-timeout N`, for example when running one million
+records:
+
+```sh
+python3 tests/system_test.py --records 1000000 --load-timeout 1800
+```
+
+The test uses unique temporary ClickHouse table names and removes them after
+the run. Use `--keep-clickhouse-tables` to retain the tables and inspect the
+inserted rows after completion; the exact names are printed at startup and in
+the final report.
+
+Listener ports are random by default and are printed when the test starts.
+Use explicit ports when capturing traffic, for example:
+
+```sh
+python3 tests/system_test.py \
+  --forward-port 24224 \
+  --forward-tls-port 24225 \
+  --otel-port 8888 \
+  --otel-tls-port 8889 \
+  --metrics-port 18123
+```
+
+ClickHouse native traffic is sent to the configured native port, normally
+`9000`; port `8123` is normally the ClickHouse HTTP interface and must not be
+used for the test's Prometheus endpoint when ClickHouse is running.
+
+ClickHouse connection settings can be overridden with
+`CLICKHOUSE_HOST`, `CLICKHOUSE_PORT`, `CLICKHOUSE_DATABASE`,
+`CLICKHOUSE_USER`, and `CLICKHOUSE_PASSWORD`.
+
+The test runs the collector and traffic generators on CPUs `0-7`, matching
+the production invocation used for comparison.
+
 ## Pipeline configuration
 
 The collector accepts the legacy array configuration and a named,
