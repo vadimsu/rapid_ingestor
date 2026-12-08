@@ -1,0 +1,465 @@
+#!/usr/bin/env python3
+"""End-to-end system test for the supported ingestion paths.
+
+This test intentionally runs outside CTest because it requires a running
+ClickHouse server and the traffic-generator binaries. It is correctness and
+liveness focused; it does not measure throughput.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import tempfile
+import time
+import urllib.request
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SEASTAR_OPTIONS = [
+    "--smp",
+    "1",
+    "--memory",
+    "512M",
+    "--overprovisioned",
+    "--reactor-backend",
+    "epoll",
+]
+
+
+def free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def ensure_port_available(port: int) -> None:
+    with socket.socket() as sock:
+        try:
+            sock.bind(("127.0.0.1", port))
+        except OSError as error:
+            raise SystemExit(
+                f"system-test requested port {port}, but it is unavailable: {error}"
+            ) from error
+
+
+def run(command: list[str], *, timeout: int = 60) -> subprocess.CompletedProcess[str]:
+    print("+", " ".join(command), flush=True)
+    return subprocess.run(command, check=True, timeout=timeout, text=True)
+
+
+def clickhouse(args: list[str], *, database: str | None = None) -> str:
+    command = [
+        "clickhouse-client",
+        "--host",
+        os.environ.get("CLICKHOUSE_HOST", "127.0.0.1"),
+        "--port",
+        os.environ.get("CLICKHOUSE_PORT", "9000"),
+        "--user",
+        os.environ.get("CLICKHOUSE_USER", "default"),
+        "--password",
+        os.environ.get("CLICKHOUSE_PASSWORD", "default"),
+        "--multiquery",
+    ]
+    if database:
+        command.extend(["--database", database])
+    command.extend(args)
+    return subprocess.check_output(command, text=True)
+
+
+def write_certificates(directory: Path) -> tuple[Path, Path, Path, Path, Path]:
+    ca_key = directory / "ca.key"
+    ca_crt = directory / "ca.crt"
+    server_key = directory / "server.key"
+    server_csr = directory / "server.csr"
+    server_crt = directory / "server.crt"
+    client_key = directory / "client.key"
+    client_csr = directory / "client.csr"
+    client_crt = directory / "client.crt"
+
+    run(["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout",
+         "-out", str(ca_key)])
+    run(["openssl", "req", "-new", "-x509", "-sha256", "-key", str(ca_key),
+         "-out", str(ca_crt), "-days", "1", "-subj",
+         "/CN=rapid-ingestor-system-test-ca"])
+    for key, csr, subject in (
+        (server_key, server_csr, "/CN=localhost"),
+        (client_key, client_csr, "/CN=rapid-ingestor-system-test-client"),
+    ):
+        run(["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout",
+             "-out", str(key)])
+        run(["openssl", "req", "-new", "-sha256", "-key", str(key), "-out",
+             str(csr), "-subj", subject])
+    server_ext = directory / "server.ext"
+    client_ext = directory / "client.ext"
+    server_ext.write_text(
+        "basicConstraints=critical,CA:FALSE\n"
+        "keyUsage=critical,digitalSignature,keyEncipherment\n"
+        "extendedKeyUsage=serverAuth\n"
+        "subjectAltName=DNS:localhost,IP:127.0.0.1\n"
+    )
+    client_ext.write_text(
+        "basicConstraints=critical,CA:FALSE\n"
+        "keyUsage=critical,digitalSignature,keyEncipherment\n"
+        "extendedKeyUsage=clientAuth\n"
+    )
+    run(["openssl", "x509", "-req", "-in", str(server_csr), "-CA", str(ca_crt),
+         "-CAkey", str(ca_key), "-CAcreateserial", "-out", str(server_crt),
+         "-days", "1", "-sha256", "-extfile", str(server_ext)])
+    run(["openssl", "x509", "-req", "-in", str(client_csr), "-CA", str(ca_crt),
+         "-CAkey", str(ca_key), "-CAcreateserial", "-out", str(client_crt),
+         "-days", "1", "-sha256", "-extfile", str(client_ext)])
+    return ca_crt, server_crt, server_key, client_crt, client_key
+
+
+def collector_config(directory: Path, ca: Path, server_crt: Path,
+                     server_key: Path, ports: dict[str, int],
+                     tables: dict[str, str]) -> Path:
+    source_limits = {
+        "max_input_bytes": 0,
+        "max_connections": 32,
+        "rate_limit_bytes_per_second": 65536,
+        "rate_limit_burst_bytes": 8192,
+    }
+    sources = {
+        "forward_plain": {
+            "type": "fluent_forward",
+            "tcp": {"address": f"127.0.0.1:{ports['forward_plain']}"},
+            **source_limits,
+        },
+        "forward_tls": {
+            "type": "fluent_forward",
+            "transport": "tls",
+            "tcp": {"address": f"127.0.0.1:{ports['forward_tls']}"},
+            "certificate": str(server_crt),
+            "key": str(server_key),
+            "trusted": str(ca),
+            **source_limits,
+        },
+        "otel_plain": {
+            "type": "opentelemetry",
+            "grpc": {"address": f"127.0.0.1:{ports['otel_plain']}"},
+            **source_limits,
+        },
+        "otel_tls": {
+            "type": "opentelemetry",
+            "transport": "tls",
+            "grpc": {"address": f"127.0.0.1:{ports['otel_tls']}"},
+            "certificate": str(server_crt),
+            "key": str(server_key),
+            "trusted": str(ca),
+            **source_limits,
+        },
+        "internal": {
+            "type": "internal_metrics",
+            "include": ["received_events_total", "sent_events_total",
+                        "errors_total", "discarded_events_total"],
+            "collection_interval_ms": 100,
+        },
+    }
+    config = {
+        "version": 1,
+        "data_dir": str(directory / "data"),
+        "sources": sources,
+        "transforms": {
+            "status_router": {
+                "type": "route",
+                "inputs": ["forward_plain", "forward_tls"],
+                "routes": {
+                    "ok": {"field": "status", "equals": "ok"},
+                    "error": {"field": "status", "equals": "error"},
+                },
+            },
+        },
+        "sinks": {
+            "forward_ok": {
+                "type": "clickhouse",
+                "inputs": ["status_router.ok"],
+                "database_table": tables["forward_ok"],
+                "host": os.environ.get("CLICKHOUSE_HOST", "127.0.0.1"),
+                "port": int(os.environ.get("CLICKHOUSE_PORT", "9000")),
+                "dbname": os.environ.get("CLICKHOUSE_DATABASE", "events"),
+                "username": os.environ.get("CLICKHOUSE_USER", "default"),
+                "password": os.environ.get("CLICKHOUSE_PASSWORD", "default"),
+                "target_column": "payload",
+                "max_batch_bytes": 4096,
+                "backpressure_pause_bytes": 8192,
+                "backpressure_resume_bytes": 4096,
+            },
+            "forward_error": {
+                "type": "clickhouse",
+                "inputs": ["status_router.error"],
+                "database_table": tables["forward_error"],
+                "host": os.environ.get("CLICKHOUSE_HOST", "127.0.0.1"),
+                "port": int(os.environ.get("CLICKHOUSE_PORT", "9000")),
+                "dbname": os.environ.get("CLICKHOUSE_DATABASE", "events"),
+                "username": os.environ.get("CLICKHOUSE_USER", "default"),
+                "password": os.environ.get("CLICKHOUSE_PASSWORD", "default"),
+                "target_column": "payload",
+                "max_batch_bytes": 4096,
+                "backpressure_pause_bytes": 8192,
+                "backpressure_resume_bytes": 4096,
+            },
+            "otel": {
+                "type": "clickhouse",
+                "inputs": ["otel_plain.traces", "otel_plain.metrics",
+                           "otel_plain.logs", "otel_tls.traces",
+                           "otel_tls.metrics", "otel_tls.logs"],
+                "database_table": tables["otel"],
+                "host": os.environ.get("CLICKHOUSE_HOST", "127.0.0.1"),
+                "port": int(os.environ.get("CLICKHOUSE_PORT", "9000")),
+                "dbname": os.environ.get("CLICKHOUSE_DATABASE", "events"),
+                "username": os.environ.get("CLICKHOUSE_USER", "default"),
+                "password": os.environ.get("CLICKHOUSE_PASSWORD", "default"),
+                "target_column": "payload",
+                "max_batch_bytes": 4096,
+                "backpressure_pause_bytes": 8192,
+                "backpressure_resume_bytes": 4096,
+            },
+            "prometheus": {
+                "type": "prometheus_exporter",
+                "inputs": ["internal"],
+                "address": "127.0.0.1",
+                "port": ports["metrics"],
+                "path": "/metrics",
+            },
+        },
+    }
+    path = directory / "collector.json"
+    path.write_text(json.dumps(config, indent=2))
+    return path
+
+
+def wait_for_port(port: int, process: subprocess.Popen[str], log) -> None:
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            raise RuntimeError("collector exited during startup")
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                return
+        except OSError:
+            time.sleep(0.1)
+    log.flush()
+    log.seek(0)
+    raise RuntimeError(
+        f"collector did not open port {port}; collector log:\n{log.read()[-8000:]}"
+    )
+
+
+def metric_text(port: int) -> str:
+    with urllib.request.urlopen(f"http://127.0.0.1:{port}/metrics", timeout=5) as response:
+        return response.read().decode()
+
+
+def print_final_report(log, metrics: str, database: str,
+                       tables: dict[str, str]) -> None:
+    log.flush()
+    log.seek(0)
+    stats = [
+        line.strip()
+        for line in log.read().splitlines()
+        if line.startswith("Listener ")
+    ]
+
+    print("\n=== FINAL CLICKHOUSE ROW COUNTS ===")
+    for name, table in tables.items():
+        count = clickhouse(["--query",
+            f"SELECT count() FROM {database}.{table} FORMAT TSV"]).strip()
+        print(f"{name} ({database}.{table}): {count}")
+
+    print("\n=== SAMPLE ROWS (up to 5 per table) ===")
+    for name, table in tables.items():
+        rows = clickhouse(["--query",
+            f"SELECT * FROM {database}.{table} LIMIT 5 FORMAT TSV"]).rstrip()
+        print(f"[{name} ({database}.{table})]")
+        print(rows if rows else "<empty>")
+
+    print("\n=== COLLECTOR STATS ===")
+    if stats:
+        for line in stats[-len(tables) * 2:]:
+            print(line)
+    else:
+        print("<no listener statistics captured>")
+
+    print("\n=== PROMETHEUS METRICS ===")
+    print(metrics.rstrip())
+    print()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--collector", type=Path,
+                        default=ROOT / "build/bin/rapid_ingestor")
+    parser.add_argument("--forward-generator", type=Path,
+                        default=ROOT / "forward_traffic_gen/bin/forward_traffic_gen")
+    parser.add_argument("--otel-generator", type=Path,
+                        default=ROOT / "otel_traffic_gen/bin/otel_traffic_gen")
+    parser.add_argument(
+        "--keep-clickhouse-tables",
+        action="store_true",
+        help="retain temporary ClickHouse tables for inspection after the test",
+    )
+    for option, description in (
+        ("forward-port", "plain Forward listener port"),
+        ("forward-tls-port", "TLS Forward listener port"),
+        ("otel-port", "plain OTLP listener port"),
+        ("otel-tls-port", "TLS OTLP listener port"),
+        ("metrics-port", "Prometheus listener port"),
+    ):
+        parser.add_argument(f"--{option}", type=int, default=0, help=description)
+    args = parser.parse_args()
+    for executable in (args.collector, args.forward_generator, args.otel_generator):
+        if not executable.exists():
+            raise SystemExit(f"missing executable: {executable}")
+    for executable in ("clickhouse-client", "openssl"):
+        if not shutil.which(executable):
+            raise SystemExit(f"missing executable: {executable}")
+
+    with tempfile.TemporaryDirectory(prefix="rapid-ingestor-system-") as raw:
+        directory = Path(raw)
+        ca, server_crt, server_key, client_crt, client_key = write_certificates(directory)
+        requested_ports = {
+            "forward_plain": args.forward_port,
+            "forward_tls": args.forward_tls_port,
+            "otel_plain": args.otel_port,
+            "otel_tls": args.otel_tls_port,
+            "metrics": args.metrics_port,
+        }
+        ports = {
+            name: requested if requested else free_port()
+            for name, requested in requested_ports.items()
+        }
+        if len(set(ports.values())) != len(ports):
+            raise SystemExit("system-test listener ports must be unique")
+        for name, requested in requested_ports.items():
+            if requested:
+                ensure_port_available(requested)
+        print(
+            "collector endpoints: "
+            + ", ".join(f"{name}=127.0.0.1:{port}" for name, port in ports.items()),
+            flush=True,
+        )
+        print(
+            "ClickHouse native endpoint: "
+            f"{os.environ.get('CLICKHOUSE_HOST', '127.0.0.1')}:"
+            f"{os.environ.get('CLICKHOUSE_PORT', '9000')}",
+            flush=True,
+        )
+        suffix = str(os.getpid())
+        tables = {name: f"system_test_{name}_{suffix}"
+                  for name in ("forward_ok", "forward_error", "otel")}
+        database = os.environ.get("CLICKHOUSE_DATABASE", "events")
+        print(
+            "system-test ClickHouse tables: "
+            + ", ".join(f"{name}={database}.{table}" for name, table in tables.items()),
+            flush=True,
+        )
+        clickhouse(["--query", "\n".join(
+            f"CREATE TABLE IF NOT EXISTS {database}.{table} (payload String) "
+            "ENGINE = MergeTree ORDER BY tuple();"
+            for table in tables.values())])
+        config = collector_config(directory, ca, server_crt, server_key, ports, tables)
+        log_path = directory / "collector.log"
+        with log_path.open("w+") as log:
+            collector_command = [str(args.collector), "--config", str(config),
+                                 *SEASTAR_OPTIONS]
+            if shutil.which("stdbuf"):
+                collector_command = ["stdbuf", "-oL", "-eL", *collector_command]
+            collector = subprocess.Popen(
+                collector_command,
+                stdout=log, stderr=subprocess.STDOUT, text=True,
+            )
+            try:
+                for port in ports.values():
+                    wait_for_port(port, collector, log)
+                run([str(args.forward_generator), "--host", "127.0.0.1",
+                     "--port", str(ports["forward_plain"]), "--status-values", "error,ok",
+                     "--entries-per-batch", "10", "--batches", "20", *SEASTAR_OPTIONS])
+                run([str(args.forward_generator), "--host", "127.0.0.1",
+                     "--port", str(ports["forward_tls"]), "--status-values", "error,ok",
+                     "--tls-ca", str(ca), "--tls-cert", str(client_crt),
+                     "--tls-key", str(client_key), "--entries-per-batch", "10",
+                     "--batches", "20", *SEASTAR_OPTIONS])
+                for signal in ("traces", "metrics", "logs"):
+                    run([str(args.otel_generator), "--host", "127.0.0.1",
+                         "--port", str(ports["otel_plain"]), "--signal", signal,
+                         "--batches", "5", *SEASTAR_OPTIONS])
+                    run([str(args.otel_generator), "--host", "127.0.0.1",
+                         "--port", str(ports["otel_tls"]), "--signal", signal,
+                         "--tls-ca", str(ca), "--tls-cert", str(client_crt),
+                         "--tls-key", str(client_key), "--batches", "5",
+                         *SEASTAR_OPTIONS])
+                run([str(args.forward_generator), "--host", "127.0.0.1",
+                     "--port", str(ports["forward_plain"]), "--status-values", "error,ok",
+                     "--entries-per-batch", "50", "--batches", "100",
+                     "--connections", "2", *SEASTAR_OPTIONS], timeout=120)
+                deadline = time.monotonic() + 30
+                while time.monotonic() < deadline:
+                    log.flush()
+                    log.seek(0)
+                    log_text = log.read()
+                    unparsed = [int(value) for value in re.findall(
+                        r"unparsed (\d+)", log_text)]
+                    if any(value != 0 for value in unparsed):
+                        raise RuntimeError(
+                            "collector reported unparsed records during system test:\n"
+                            f"{log_text[-8000:]}"
+                        )
+                    counts = clickhouse(["--query",
+                        f"SELECT '{tables['forward_ok']}', count() FROM "
+                        f"{database}.{tables['forward_ok']} UNION ALL "
+                        f"SELECT '{tables['forward_error']}', count() FROM "
+                        f"{database}.{tables['forward_error']} UNION ALL "
+                        f"SELECT '{tables['otel']}', count() FROM "
+                        f"{database}.{tables['otel']} FORMAT TSV"])
+                    count_lines = [line for line in counts.splitlines() if line.strip()]
+                    if (
+                        len(count_lines) == len(tables)
+                        and all(int(line.split("\t")[1]) > 0 for line in count_lines)
+                    ):
+                        break
+                    time.sleep(0.5)
+                else:
+                    log.flush()
+                    log.seek(0)
+                    raise RuntimeError(
+                        f"expected rows were not inserted:\n{counts}\n"
+                        f"collector log:\n{log.read()[-8000:]}"
+                    )
+                metrics = metric_text(ports["metrics"])
+                if "# HELP" not in metrics and "# TYPE" not in metrics:
+                    raise RuntimeError(
+                        "Prometheus endpoint returned no Prometheus exposition data"
+                    )
+                print_final_report(log, metrics, database, tables)
+                if collector.poll() is not None:
+                    raise RuntimeError("collector exited during system test")
+            finally:
+                collector.terminate()
+                try:
+                    collector.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    collector.kill()
+                    collector.wait()
+            print(f"collector log: {log_path}")
+        if args.keep_clickhouse_tables:
+            print(
+                "retaining ClickHouse tables for inspection "
+                "(remove them manually when finished)",
+                flush=True,
+            )
+        else:
+            clickhouse(["--query", "\n".join(
+                f"DROP TABLE IF EXISTS {database}.{table};" for table in tables.values())])
+    print("system test passed")
+
+
+if __name__ == "__main__":
+    main()

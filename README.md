@@ -12,6 +12,54 @@ After building `rapid_ingestor` and `otel_traffic_gen` in `build/`, run
 `python3 tests/otel_integration_test.py` to test traces, metrics, logs,
 connection cleanup, and failure handling without a ClickHouse server.
 
+## End-to-end system test
+
+The full correctness/liveness system test requires a running ClickHouse
+server, `clickhouse-client`, `openssl`, and both traffic generators. It
+creates temporary mTLS credentials and tables, then exercises:
+
+- Forward and OTLP ingestion, including traces, metrics, and logs
+- Plain and mutual-TLS listeners
+- Conditional Forward routing into separate ClickHouse tables
+- Prometheus metrics export
+- Small sink buffers and backpressure limits
+- Collector liveness while traffic is flowing
+
+It intentionally does not measure throughput and is not registered with
+CTest:
+
+```sh
+cmake --build build --target rapid_ingestor
+cmake --build forward_traffic_gen
+cmake --build otel_traffic_gen
+python3 tests/system_test.py
+```
+
+The test uses unique temporary ClickHouse table names and removes them after
+the run. Use `--keep-clickhouse-tables` to retain the tables and inspect the
+inserted rows after completion; the exact names are printed at startup and in
+the final report.
+
+Listener ports are random by default and are printed when the test starts.
+Use explicit ports when capturing traffic, for example:
+
+```sh
+python3 tests/system_test.py \
+  --forward-port 24224 \
+  --forward-tls-port 24225 \
+  --otel-port 8888 \
+  --otel-tls-port 8889 \
+  --metrics-port 18123
+```
+
+ClickHouse native traffic is sent to the configured native port, normally
+`9000`; port `8123` is normally the ClickHouse HTTP interface and must not be
+used for the test's Prometheus endpoint when ClickHouse is running.
+
+ClickHouse connection settings can be overridden with
+`CLICKHOUSE_HOST`, `CLICKHOUSE_PORT`, `CLICKHOUSE_DATABASE`,
+`CLICKHOUSE_USER`, and `CLICKHOUSE_PASSWORD`.
+
 ## Pipeline configuration
 
 The collector accepts the legacy array configuration and a named,
