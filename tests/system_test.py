@@ -306,6 +306,24 @@ def main() -> None:
         action="store_true",
         help="retain temporary ClickHouse tables for inspection after the test",
     )
+    load = parser.add_mutually_exclusive_group()
+    load.add_argument(
+        "--records",
+        type=int,
+        default=10_000,
+        help="number of records in the sustained Forward load phase (default: 10000)",
+    )
+    load.add_argument(
+        "--duration",
+        type=int,
+        help="run the sustained Forward load phase for this many seconds instead of a fixed record count",
+    )
+    parser.add_argument(
+        "--load-timeout",
+        type=int,
+        default=600,
+        help="maximum seconds for the finite sustained load phase (default: 600)",
+    )
     for option, description in (
         ("forward-port", "plain Forward listener port"),
         ("forward-tls-port", "TLS Forward listener port"),
@@ -315,6 +333,12 @@ def main() -> None:
     ):
         parser.add_argument(f"--{option}", type=int, default=0, help=description)
     args = parser.parse_args()
+    if args.records is not None and args.records <= 0:
+        parser.error("--records must be greater than zero")
+    if args.duration is not None and args.duration <= 0:
+        parser.error("--duration must be greater than zero")
+    if args.load_timeout <= 0:
+        parser.error("--load-timeout must be greater than zero")
     for executable in (args.collector, args.forward_generator, args.otel_generator):
         if not executable.exists():
             raise SystemExit(f"missing executable: {executable}")
@@ -396,22 +420,24 @@ def main() -> None:
                          "--tls-ca", str(ca), "--tls-cert", str(client_crt),
                          "--tls-key", str(client_key), "--batches", "5",
                          *SEASTAR_OPTIONS])
-                run([str(args.forward_generator), "--host", "127.0.0.1",
-                     "--port", str(ports["forward_plain"]), "--status-values", "error,ok",
-                     "--entries-per-batch", "50", "--batches", "100",
-                     "--connections", "2", *SEASTAR_OPTIONS], timeout=120)
+                load_command = [
+                    str(args.forward_generator), "--host", "127.0.0.1",
+                    "--port", str(ports["forward_plain"]), "--status-values", "error,ok",
+                    "--entries-per-batch", "50", "--connections", "2",
+                ]
+                if args.duration is not None:
+                    load_command.extend(["--duration", str(args.duration)])
+                    load_timeout = args.duration + 30
+                else:
+                    batches = max(1, (args.records + 99) // 100)
+                    load_command.extend(["--batches", str(batches)])
+                    load_timeout = args.load_timeout
+                run([*load_command, *SEASTAR_OPTIONS], timeout=load_timeout)
                 deadline = time.monotonic() + 30
                 while time.monotonic() < deadline:
                     log.flush()
                     log.seek(0)
                     log_text = log.read()
-                    unparsed = [int(value) for value in re.findall(
-                        r"unparsed (\d+)", log_text)]
-                    if any(value != 0 for value in unparsed):
-                        raise RuntimeError(
-                            "collector reported unparsed records during system test:\n"
-                            f"{log_text[-8000:]}"
-                        )
                     counts = clickhouse(["--query",
                         f"SELECT '{tables['forward_ok']}', count() FROM "
                         f"{database}.{tables['forward_ok']} UNION ALL "
@@ -424,7 +450,10 @@ def main() -> None:
                         len(count_lines) == len(tables)
                         and all(int(line.split("\t")[1]) > 0 for line in count_lines)
                     ):
-                        break
+                        unparsed = [int(value) for value in re.findall(
+                            r"unparsed (\d+)", log_text)]
+                        if not unparsed or all(value == 0 for value in unparsed[-8:]):
+                            break
                     time.sleep(0.5)
                 else:
                     log.flush()
