@@ -46,6 +46,10 @@ python3 tests/system_test.py --records 100000
 python3 tests/system_test.py --duration 300
 ```
 
+During the sustained phase, plain Forward, TLS Forward, plain OTLP, and TLS
+OTLP traffic generators run concurrently. This keeps all listener paths
+active while backpressure and ClickHouse delivery are exercised.
+
 Finite loads have a 600-second subprocess timeout by default. Increase or
 decrease it with `--load-timeout N`, for example when running one million
 records:
@@ -78,6 +82,9 @@ used for the test's Prometheus endpoint when ClickHouse is running.
 ClickHouse connection settings can be overridden with
 `CLICKHOUSE_HOST`, `CLICKHOUSE_PORT`, `CLICKHOUSE_DATABASE`,
 `CLICKHOUSE_USER`, and `CLICKHOUSE_PASSWORD`.
+
+The test runs the collector and traffic generators on CPUs `0-7`, matching
+the production invocation used for comparison.
 
 ## Pipeline configuration
 

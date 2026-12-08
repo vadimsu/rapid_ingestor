@@ -20,6 +20,7 @@ import time
 import urllib.request
 from pathlib import Path
 import signal
+import traceback
 
 tables = dict()
 database = None
@@ -34,8 +35,6 @@ ROOT = Path(__file__).resolve().parents[1]
 SEASTAR_OPTIONS = [
     "--cpus",
     "0-7",
-    "--memory",
-    "512M",
     "--overprovisioned",
     "--reactor-backend",
     "epoll",
@@ -61,6 +60,39 @@ def ensure_port_available(port: int) -> None:
 def run(command: list[str], *, timeout: int = 60) -> subprocess.CompletedProcess[str]:
     print("+", " ".join(command), flush=True)
     return subprocess.run(command, check=True, timeout=timeout, text=True)
+
+
+def run_parallel(commands: list[list[str]], *, timeout: int) -> None:
+    print("starting parallel traffic generators:", flush=True)
+    for command in commands:
+        print("+", " ".join(command), flush=True)
+    processes = [subprocess.Popen(command, text=True) for command in commands]
+    deadline = time.monotonic() + timeout
+    try:
+        while processes:
+            for process in processes:
+                return_code = process.poll()
+                if return_code is None:
+                    continue
+                processes.remove(process)
+                if return_code != 0:
+                    raise subprocess.CalledProcessError(return_code, process.args)
+            if processes:
+                if time.monotonic() >= deadline:
+                    raise subprocess.TimeoutExpired(
+                        processes[0].args, timeout
+                    )
+                time.sleep(0.1)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        for process in processes:
+            process.terminate()
+        for process in processes:
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+        raise
 
 
 def clickhouse(args: list[str], *, database: str | None = None) -> str:
@@ -256,10 +288,14 @@ def collector_config(directory: Path, ca: Path, server_crt: Path,
 
 def wait_for_port(port: int, process: subprocess.Popen[str], log) -> None:
     deadline = time.monotonic() + 20
-#    while time.monotonic() < deadline:
-    while True:
+    while time.monotonic() < deadline:
         if process.poll() is not None:
-            raise RuntimeError("collector exited during startup")
+            log.flush()
+            log.seek(0)
+            raise RuntimeError(
+                f"collector exited during startup with code {process.returncode}; "
+                f"collector log:\n{log.read()[-8000:]}"
+            )
         try:
             with socket.create_connection(("127.0.0.1", port), timeout=0.2):
                 return
@@ -420,12 +456,13 @@ def main() -> None:
                 collector_command = ["stdbuf", "-oL", "-eL", *collector_command]
             collector = subprocess.Popen(
                 collector_command,
-                stdout=log, stderr=subprocess.DEVNULL, text=True,
+                stdout=log, stderr=subprocess.STDOUT, text=True,
             )
             print('collector is now running')
             try:
                 for port in ports.values():
                     wait_for_port(port, collector, log)
+                    print('port ',port,' is open')
                 run([str(args.forward_generator), "--host", "127.0.0.1",
                      "--port", str(ports["forward_plain"]), "--status-values", "error,ok",
                      "--entries-per-batch", "10", "--batches", "20", *SEASTAR_OPTIONS])
@@ -455,7 +492,37 @@ def main() -> None:
                     batches = max(1, (args.records + 99) // 100)
                     load_command.extend(["--batches", str(batches)])
                     load_timeout = args.load_timeout
-                run([*load_command, *SEASTAR_OPTIONS], timeout=load_timeout)
+                if args.duration is not None:
+                    otel_batches = 0
+                else:
+                    otel_batches = max(1, args.records)
+                parallel_commands = [
+                    [*load_command, *SEASTAR_OPTIONS],
+                    [
+                        str(args.forward_generator), "--host", "127.0.0.1",
+                        "--port", str(ports["forward_tls"]),
+                        "--status-values", "error,ok",
+                        "--entries-per-batch", "50", "--connections", "2",
+                        *(["--duration", str(args.duration)]
+                          if args.duration is not None else
+                          ["--batches", str(batches)]),
+                        "--tls-ca", str(ca), "--tls-cert", str(client_crt),
+                        "--tls-key", str(client_key), *SEASTAR_OPTIONS,
+                    ],
+                    [
+                        str(args.otel_generator), "--host", "127.0.0.1",
+                        "--port", str(ports["otel_plain"]), "--signal", "traces",
+                        "--batches", str(otel_batches), *SEASTAR_OPTIONS,
+                    ],
+                    [
+                        str(args.otel_generator), "--host", "127.0.0.1",
+                        "--port", str(ports["otel_tls"]), "--signal", "traces",
+                        "--batches", str(otel_batches),
+                        "--tls-ca", str(ca), "--tls-cert", str(client_crt),
+                        "--tls-key", str(client_key), *SEASTAR_OPTIONS,
+                    ],
+                ]
+                run_parallel(parallel_commands, timeout=load_timeout)
                 deadline = time.monotonic() + 30
                 while time.monotonic() < deadline:
                     log.flush()
@@ -473,9 +540,9 @@ def main() -> None:
                         len(count_lines) == len(tables)
                         and all(int(line.split("\t")[1]) > 0 for line in count_lines)
                     ):
-                        unparsed = [int(value) for value in re.findall(
-                            r"unparsed (\d+)", log_text)]
-                        if not unparsed or all(value == 0 for value in unparsed[-8:]):
+                        pending = [int(value) for value in re.findall(
+                            r"pending bytes (\d+)", log_text)]
+                        if not pending or all(value == 0 for value in pending[-8:]):
                             break
                     time.sleep(0.5)
                 else:
@@ -516,7 +583,8 @@ def main() -> None:
 if __name__ == "__main__":
     try:
         main()
-    except KeyboardInterrupt:
-        print("\nCaught Ctrl+C! Cleaning up and exiting...")
+    except Exception as exc:
+        print(exc)
+        traceback.print_exc()
         clickhouse(["--query", "\n".join(
                 f"DROP TABLE IF EXISTS {database}.{table};" for table in tables.values())])

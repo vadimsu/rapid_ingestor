@@ -8,4 +8,5 @@ ulimit -n 65535
     --signal traces \
     --connections 1 \
     --batches 0 \
+    --cpus 8-9
     "$@"
