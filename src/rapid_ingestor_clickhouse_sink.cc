@@ -206,6 +206,8 @@ seastar::future<> ClickHouseSink::start() {
 	_conn = co_await ClickHouseNative::ClickHouseNativeConnection::connect(
 		_host, _port, _dbname, _username, _password, _tls, _tlsCa, _tlsCert,
 		_tlsKey, _tlsServerName);
+	std::exception_ptr startup_error;
+	try {
 	fmt::print("Clickhouse connection established\n");
 
 	if (!_columns.empty()) {
@@ -258,9 +260,95 @@ seastar::future<> ClickHouseSink::start() {
 		}
 	}
 	fmt::print("starting timer to flush\n");
-	_flushTimer.set_callback([this] { (void)flush(); });
+	_flushTimer.set_callback([this] {
+		(void)onFlushTimer().handle_exception([] (std::exception_ptr error) {
+			try {
+				std::rethrow_exception(error);
+			} catch (const std::exception& e) {
+				fmt::print(stderr, "ClickHouse sink timer failed: {}\n", e.what());
+			} catch (...) {
+				fmt::print(stderr, "ClickHouse sink timer failed\n");
+			}
+		});
+	});
 	_flushTimer.arm_periodic(kFlushInterval);
 	fmt::print("timer to flush started\n");
+	} catch (...) {
+		startup_error = std::current_exception();
+	}
+	if (startup_error) {
+		auto connection = std::move(_conn);
+		if (connection) {
+			try {
+				co_await connection->close();
+			} catch (...) {
+			}
+		}
+		std::rethrow_exception(startup_error);
+	}
+}
+
+seastar::future<> ClickHouseSink::onFlushTimer() {
+	if (!_conn) {
+		co_await reconnect();
+	}
+	if (!_flushInProgress) {
+		co_await flush();
+	}
+}
+
+seastar::future<> ClickHouseSink::reconnect() {
+	auto now = std::chrono::steady_clock::now();
+	if (_conn || _reconnectInProgress || now < _nextReconnectAttempt) {
+		co_return;
+	}
+	_reconnectInProgress = true;
+//	fmt::print("ClickHouse sink: reconnect attempt {} {} {} {} {} {} {} {} {} {}\n",_host,_port,_dbname,_username,_password,_tls,_tlsCa,_tlsCert,_tlsKey,_tlsServerName);
+	std::exception_ptr connection_error;
+	try {
+		_conn = co_await ClickHouseNative::ClickHouseNativeConnection::connect(
+			_host, _port, _dbname, _username, _password, _tls, _tlsCa, _tlsCert,
+			_tlsKey, _tlsServerName);
+		if (_mode == SinkMode::DynamicType) {
+			co_await _conn->executeQuery(
+				"SET allow_experimental_variant_type = 1, "
+				"allow_suspicious_variant_types = 1");
+		} else if (_mode == SinkMode::NativeJson) {
+			co_await _conn->executeQuery(
+				"SET allow_experimental_json_type = 1");
+		}
+		_reconnectBackoff = std::chrono::milliseconds(1000);
+		_nextReconnectAttempt = {};
+		fmt::print("ClickHouse sink: connection established\n");
+	} catch (...) {
+		connection_error = std::current_exception();
+	}
+	if (connection_error) {
+		try {
+			std::rethrow_exception(connection_error);
+		} catch (const std::exception& e) {
+			fmt::print(stderr, "ClickHouse sink: connection attempt failed: {}; "
+				"retrying in {} ms\n", e.what(), _reconnectBackoff.count());
+		} catch (...) {
+			fmt::print(stderr, "ClickHouse sink: connection attempt failed; "
+				"retrying in {} ms\n", _reconnectBackoff.count());
+		}
+		auto connection = std::move(_conn);
+		if (connection) {
+			try {
+				co_await connection->close();
+			} catch (...) {
+			}
+		}
+		scheduleReconnect();
+	}
+	_reconnectInProgress = false;
+}
+
+void ClickHouseSink::scheduleReconnect() {
+	_nextReconnectAttempt = std::chrono::steady_clock::now() + _reconnectBackoff;
+	_reconnectBackoff = std::min(_reconnectBackoff * 2,
+		std::chrono::milliseconds(30000));
 }
 
 seastar::future<> ClickHouseSink::stop() {
@@ -371,17 +459,11 @@ seastar::future<> ClickHouseSink::flush() {
 	if (_flushInProgress) {
 		co_return;
 	}
-	if (!_conn && _retryBatch.empty()){
+	if (_pendingRows == 0 && _retryBatch.empty()) {
 		co_return;
 	}
 	if (!_conn) {
-		try {
-			_conn = co_await ClickHouseNative::ClickHouseNativeConnection::connect(
-				_host, _port, _dbname, _username, _password, _tls, _tlsCa,
-				_tlsCert, _tlsKey, _tlsServerName);
-		} catch (...) {
-			co_return;
-		}
+		co_return;
 	}
 
 	ClickHouseNative::ColumnBatch batch;
@@ -426,43 +508,31 @@ seastar::future<> ClickHouseSink::flush() {
 	_capacityAvailable.broadcast();
 	auto rows = batch.rows;
 	bool inserted = false;
-	for (unsigned attempt = 0; attempt < 3 && !inserted; ++attempt) {
-		if (!_conn) {
-			try {
-				_conn = co_await ClickHouseNative::ClickHouseNativeConnection::connect(
-					_host, _port, _dbname, _username, _password, _tls, _tlsCa,
-					_tlsCert, _tlsKey, _tlsServerName);
-			} catch (...) {
-				fmt::print(stderr,
-					"ClickHouse sink: reconnect to '{}' failed\n", table);
-				continue;
-			}
-		}
-		bool failed = false;
+	std::exception_ptr insert_error;
+	try {
+		co_await _conn->insertRows(_table, batch);
+		inserted = true;
+	} catch (...) {
+		insert_error = std::current_exception();
+	}
+	if (insert_error) {
 		try {
-			co_await _conn->insertRows(_table, batch);
-			inserted = true;
+			std::rethrow_exception(insert_error);
+		} catch (const std::exception& e) {
+			fmt::print(stderr, "ClickHouse sink: insert into '{}' failed: {}; "
+				"connection lost\n", table, e.what());
 		} catch (...) {
-			fmt::print(stderr, "ClickHouse sink: insert into '{}' failed (attempt {})\n",
-				table, attempt + 1);
-			failed = true;
+			fmt::print(stderr, "ClickHouse sink: insert into '{}' failed; "
+				"connection lost\n", table);
 		}
-		if (failed) {
+		auto connection = std::move(_conn);
+		if (connection) {
 			try {
-				co_await _conn->close();
-			} catch (...) {}
-			_conn = {};
-			if (attempt + 1 < 3) {
-				try {
-					_conn = co_await ClickHouseNative::ClickHouseNativeConnection::connect(
-						_host, _port, _dbname, _username, _password, _tls, _tlsCa,
-						_tlsCert, _tlsKey, _tlsServerName);
-				} catch (...) {
-					fmt::print(stderr,
-						"ClickHouse sink: reconnect to '{}' failed\n", table);
-				}
+				co_await connection->close();
+			} catch (...) {
 			}
 		}
+		scheduleReconnect();
 	}
 	if (inserted) {
 		_rowsInserted += rows;

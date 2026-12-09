@@ -210,10 +210,12 @@ struct ColumnBatch {
 	ColumnBatch(ColumnBatch&& other){
 		columns.swap(other.columns);
 		rows = other.rows;
+		other.rows = 0;
 	}
 	ColumnBatch& operator=(ColumnBatch&& other){
 		columns.swap(other.columns);
 		rows = other.rows;
+		other.rows = 0;
 		return *this;
 	}
 };
@@ -298,7 +300,19 @@ public:
 		auto socket = co_await transport.connect();
 		auto conn = seastar::make_lw_shared<ClickHouseNativeConnection>(
 			std::move(socket));
-		co_await conn->handshake(dbname, username, password);
+		std::exception_ptr handshake_error;
+		try {
+			co_await conn->handshake(dbname, username, password);
+		} catch (...) {
+			handshake_error = std::current_exception();
+		}
+		if (handshake_error) {
+			try {
+				co_await conn->close();
+			} catch (...) {
+			}
+			std::rethrow_exception(handshake_error);
+		}
 		co_return conn;
 	}
 
@@ -348,8 +362,8 @@ public:
 		std::string buf;
 		appendQueryPacket(buf, nextQueryId(), query);
 		appendEmptyDataMarker(buf);
-			co_await _connection->output().write(buf);
-			co_await _connection->output().flush();
+		co_await _connection->send(std::move(buf));
+		co_await _connection->flush();
 		co_await drainResponses(outRows);
 	}
 
@@ -391,8 +405,8 @@ public:
 		queryBuf.reserve(queryText.size() + 32);
 		appendQueryPacket(queryBuf, nextQueryId(), queryText);
 		appendEmptyDataMarker(queryBuf);
-		co_await _connection->output().write(queryBuf);
-		co_await _connection->output().flush();
+		co_await _connection->send(std::move(queryBuf));
+		co_await _connection->flush();
 
 		// Drain metadata packets until the schema Data block (a header block:
 		// columns present, 0 rows). We already know the target shape matches
@@ -437,13 +451,13 @@ public:
 			putString(dataBuf, col.type);
 			col.encode(dataBuf);
 		}
-		co_await _connection->output().write(dataBuf);
+		co_await _connection->send(std::move(dataBuf));
 
 		std::string endBuf;
 		endBuf.reserve(16);
 		appendEmptyDataMarker(endBuf);
-		co_await _connection->output().write(endBuf);
-		co_await _connection->output().flush();
+		co_await _connection->send(std::move(endBuf));
+		co_await _connection->flush();
 
 		co_await drainResponses(nullptr);
 	}
@@ -510,8 +524,8 @@ private:
 		putString(buf, dbname);
 		putString(buf, username);
 		putString(buf, password);
-		co_await _connection->output().write(buf);
-		co_await _connection->output().flush();
+		co_await _connection->send(std::move(buf));
+		co_await _connection->flush();
 
 		auto packetType = co_await getVarUInt();
 		if (packetType == static_cast<uint64_t>(ServerPacket::Exception)) {

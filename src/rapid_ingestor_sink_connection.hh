@@ -4,6 +4,8 @@
 #include <seastar/core/iostream.hh>
 #include <seastar/core/shared_ptr.hh>
 #include <seastar/core/when_all.hh>
+#include <deque>
+#include <exception>
 
 namespace RapidIngestor {
 
@@ -17,19 +19,90 @@ public:
 		  _output(_socket.output()) {}
 
 	seastar::input_stream<char>& input() { return _input; }
-	seastar::output_stream<char>& output() { return _output; }
+
+	seastar::future<> send(std::string buffer) {
+		if (_dead) {
+			return seastar::make_exception_future<>(
+				std::runtime_error("sink connection is closed"));
+		}
+		_queue.push_back(std::move(buffer));
+		if (!_transmitting) {
+			_transmitting = true;
+			_tx_finished = transmit();
+		}
+		return seastar::make_ready_future<>();
+	}
+
+	seastar::future<> flush() {
+		auto tx = std::move(_tx_finished);
+		_tx_finished = seastar::make_ready_future<>();
+		return std::move(tx);
+	}
 
 	seastar::future<> close() {
-		auto input = _input.close();
-		auto output = _output.close();
-		return seastar::when_all_succeed(std::move(input), std::move(output))
-			.then([](auto) {});
+		if (_closed) {
+			return seastar::make_ready_future<>();
+		}
+		_closed = true;
+		_dead = true;
+		auto tx = std::move(_tx_finished);
+		_tx_finished = seastar::make_ready_future<>();
+		return closeStreams(std::move(tx));
 	}
 
 private:
+	seastar::future<> closeStreams(seastar::future<> tx) {
+		std::exception_ptr error;
+		try {
+			co_await std::move(tx);
+		} catch (...) {
+			error = std::current_exception();
+		}
+		try {
+			co_await _input.close();
+		} catch (...) {
+			if (!error) error = std::current_exception();
+		}
+		try {
+			co_await _output.close();
+		} catch (...) {
+			if (!error) error = std::current_exception();
+		}
+		if (error) {
+			std::rethrow_exception(error);
+		}
+	}
+
+	seastar::future<> transmit() {
+		try {
+			for (;;) {
+				while (!_queue.empty()) {
+					auto buffer = std::move(_queue.front());
+					_queue.pop_front();
+					co_await _output.write(std::move(buffer));
+				}
+				co_await _output.flush();
+				if (_queue.empty()) {
+					break;
+				}
+			}
+			_transmitting = false;
+		} catch (...) {
+			_queue.clear();
+			_transmitting = false;
+			_dead = true;
+			throw;
+		}
+	}
+
 	seastar::connected_socket _socket;
 	seastar::input_stream<char> _input;
 	seastar::output_stream<char> _output;
+	std::deque<std::string> _queue;
+	seastar::future<> _tx_finished = seastar::make_ready_future<>();
+	bool _transmitting = false;
+	bool _dead = false;
+	bool _closed = false;
 };
 
 class SinkConnectionTransport {
