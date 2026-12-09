@@ -144,6 +144,8 @@ private:
 	uint64_t _rowsInserted = 0;
 	bool _flushInProgress = false;
 	seastar::condition_variable _capacityAvailable;
+	ClickHouseNative::ColumnBatch _retryBatch;
+	size_t _retryRows = 0;
 };
 
 } // namespace RapidIngestor

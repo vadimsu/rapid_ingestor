@@ -371,20 +371,34 @@ seastar::future<> ClickHouseSink::flush() {
 	if (_flushInProgress) {
 		co_return;
 	}
-	if (!_conn){
+	if (!_conn && _retryBatch.empty()){
 		co_return;
+	}
+	if (!_conn) {
+		try {
+			_conn = co_await ClickHouseNative::ClickHouseNativeConnection::connect(
+				_host, _port, _dbname, _username, _password, _tls, _tlsCa,
+				_tlsCert, _tlsKey, _tlsServerName);
+		} catch (...) {
+			co_return;
+		}
 	}
 
 	ClickHouseNative::ColumnBatch batch;
-	batch.rows = _pendingRows;
+	bool retrying = !_retryBatch.empty();
+	if (retrying) {
+		batch = std::move(_retryBatch);
+	} else {
+		batch.rows = _pendingRows;
+	}
 	auto idx = _payloadColumnDataIdx;
-	_payloadColumnDataIdx = 1 - _payloadColumnDataIdx;
+	if (!retrying) _payloadColumnDataIdx = 1 - _payloadColumnDataIdx;
 
-	if (_columns.empty()) {
+	if (!retrying && _columns.empty()) {
 		_payloadColumnData[_payloadColumnDataIdx].clear();
 		batch.columns.push_back(ClickHouseNative::makePrebakedStringColumn(
 			seastar::sstring(_targetColumn), std::move(_payloadColumnData[idx])));
-	} else {
+	} else if (!retrying) {
 		// Attach all pre-baked per-column buffers to the batch and clear
 		// them (capacity intact, zero reallocations) for the next cycle.
 		for (auto& col : _columns) {
@@ -406,26 +420,60 @@ seastar::future<> ClickHouseSink::flush() {
 		}
 	}
 
-	_pendingRows = 0;
+	if (!retrying) _pendingRows = 0;
 	auto table = _table;
 	_flushInProgress = true;
 	_capacityAvailable.broadcast();
 	auto rows = batch.rows;
-	co_await _conn->insertRows(_table, std::move(batch)).then([this, rows] {
-		_rowsInserted += rows;
-	}).handle_exception([table] (std::exception_ptr ep) {
-		try {
-			std::rethrow_exception(ep);
-		} catch (const std::exception& error) {
-			fmt::print(stderr, "ClickHouse sink: insert into '{}' failed: {}\n",
-				table, error.what());
-		} catch (...) {
-			fmt::print(stderr,
-				"ClickHouse sink: insert into '{}' failed with unknown error\n", table);
+	bool inserted = false;
+	for (unsigned attempt = 0; attempt < 3 && !inserted; ++attempt) {
+		if (!_conn) {
+			try {
+				_conn = co_await ClickHouseNative::ClickHouseNativeConnection::connect(
+					_host, _port, _dbname, _username, _password, _tls, _tlsCa,
+					_tlsCert, _tlsKey, _tlsServerName);
+			} catch (...) {
+				fmt::print(stderr,
+					"ClickHouse sink: reconnect to '{}' failed\n", table);
+				continue;
+			}
 		}
-		return seastar::make_ready_future<>();
-	});
-	_pendingBytes = 0;//after as it serves backpressure
+		bool failed = false;
+		try {
+			co_await _conn->insertRows(_table, batch);
+			inserted = true;
+		} catch (...) {
+			fmt::print(stderr, "ClickHouse sink: insert into '{}' failed (attempt {})\n",
+				table, attempt + 1);
+			failed = true;
+		}
+		if (failed) {
+			try {
+				co_await _conn->close();
+			} catch (...) {}
+			_conn = {};
+			if (attempt + 1 < 3) {
+				try {
+					_conn = co_await ClickHouseNative::ClickHouseNativeConnection::connect(
+						_host, _port, _dbname, _username, _password, _tls, _tlsCa,
+						_tlsCert, _tlsKey, _tlsServerName);
+				} catch (...) {
+					fmt::print(stderr,
+						"ClickHouse sink: reconnect to '{}' failed\n", table);
+				}
+			}
+		}
+	}
+	if (inserted) {
+		_rowsInserted += rows;
+		if (retrying) _retryRows = 0;
+		_pendingBytes = 0;//after successful delivery, release backpressure
+	} else {
+		// Keep the exact failed batch. It is retried by the next timer tick;
+		// importantly, rowsInserted is not advanced for failed delivery.
+		_retryRows = rows;
+		_retryBatch = std::move(batch);
+	}
 	_flushInProgress = false;
 }
 
