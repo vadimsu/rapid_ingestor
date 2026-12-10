@@ -95,6 +95,33 @@ def run_parallel(commands: list[list[str]], *, timeout: int) -> None:
         raise
 
 
+def run_parallel_for_duration(
+    commands: list[list[str]], *, duration: int
+) -> None:
+    print("starting duration-based parallel traffic generators:", flush=True)
+    for command in commands:
+        print("+", " ".join(command), flush=True)
+    processes = [subprocess.Popen(command, text=True) for command in commands]
+    deadline = time.monotonic() + duration
+    try:
+        while time.monotonic() < deadline:
+            for process in processes:
+                return_code = process.poll()
+                if return_code is not None and return_code != 0:
+                    raise subprocess.CalledProcessError(return_code, process.args)
+            time.sleep(0.1)
+    finally:
+        for process in processes:
+            if process.poll() is None:
+                process.terminate()
+        for process in processes:
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+
+
 def clickhouse(args: list[str], *, database: str | None = None) -> str:
     command = [
         "clickhouse-client",
@@ -112,6 +139,47 @@ def clickhouse(args: list[str], *, database: str | None = None) -> str:
         command.extend(["--database", database])
     command.extend(args)
     return subprocess.check_output(command, text=True)
+
+
+def table_counts(database: str, tables: dict[str, str]) -> dict[str, int]:
+    result = clickhouse(["--query",
+        f"SELECT '{tables['forward_ok']}', count() FROM "
+        f"{database}.{tables['forward_ok']} UNION ALL "
+        f"SELECT '{tables['forward_error']}', count() FROM "
+        f"{database}.{tables['forward_error']} UNION ALL "
+        f"SELECT '{tables['otel']}', count() FROM "
+        f"{database}.{tables['otel']} FORMAT TSV"])
+    counts = {}
+    for line in result.splitlines():
+        name, count = line.split("\t")
+        counts[name] = int(count)
+    return counts
+
+
+def wait_for_clickhouse(database: str) -> None:
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        try:
+            clickhouse(["--query", "SELECT 1 FORMAT TSV"], database=database)
+            return
+        except subprocess.CalledProcessError:
+            time.sleep(1)
+    raise RuntimeError("ClickHouse did not become queryable after restart")
+
+
+def pending_bytes_from_log(log) -> int:
+    log.flush()
+    log.seek(0)
+    listener_lines = [
+        line for line in log.read().splitlines()
+        if line.startswith("Listener ")
+    ]
+    values = [
+        int(match.group(1))
+        for line in listener_lines[-4:]
+        if (match := re.search(r"pending bytes (\d+)", line))
+    ]
+    return sum(values)
 
 
 def write_certificates(directory: Path) -> tuple[Path, Path, Path, Path, Path]:
@@ -382,6 +450,22 @@ def main() -> None:
         default=600,
         help="maximum seconds for the finite sustained load phase (default: 600)",
     )
+    parser.add_argument(
+        "--clickhouse-reconnect",
+        action="store_true",
+        help="stop and restart ClickHouse while traffic is running",
+    )
+    parser.add_argument(
+        "--clickhouse-outage-seconds",
+        type=int,
+        default=5,
+        help="ClickHouse outage duration for --clickhouse-reconnect (default: 5)",
+    )
+    parser.add_argument(
+        "--clickhouse-service",
+        default="clickhouse-server",
+        help="systemd service used by --clickhouse-reconnect",
+    )
     for option, description in (
         ("forward-port", "plain Forward listener port"),
         ("forward-tls-port", "TLS Forward listener port"),
@@ -397,12 +481,16 @@ def main() -> None:
         parser.error("--duration must be greater than zero")
     if args.load_timeout <= 0:
         parser.error("--load-timeout must be greater than zero")
+    if args.clickhouse_outage_seconds <= 0:
+        parser.error("--clickhouse-outage-seconds must be greater than zero")
     for executable in (args.collector, args.forward_generator, args.otel_generator):
         if not executable.exists():
             raise SystemExit(f"missing executable: {executable}")
     for executable in ("clickhouse-client", "openssl"):
         if not shutil.which(executable):
             raise SystemExit(f"missing executable: {executable}")
+    if args.clickhouse_reconnect and not shutil.which("systemctl"):
+        raise SystemExit("--clickhouse-reconnect requires systemctl")
 
     with tempfile.TemporaryDirectory(prefix="rapid-ingestor-system-") as raw:
         directory = Path(raw)
@@ -522,36 +610,80 @@ def main() -> None:
                         "--tls-key", str(client_key), *SEASTAR_OPTIONS,
                     ],
                 ]
-                run_parallel(parallel_commands, timeout=load_timeout)
+                def run_load_phase(label: str) -> dict[str, int]:
+                    print(f"starting load phase: {label}", flush=True)
+                    if args.duration is not None:
+                        run_parallel_for_duration(
+                            parallel_commands, duration=args.duration
+                        )
+                    else:
+                        run_parallel(parallel_commands, timeout=load_timeout)
+                    time.sleep(3)
+                    phase_counts = table_counts(database, tables)
+                    inserted = sum(phase_counts.values())
+                    pending = pending_bytes_from_log(log)
+                    print(
+                        f"rows after load phase '{label}': "
+                        + ", ".join(
+                            f"{name}={count}"
+                            for name, count in phase_counts.items()
+                        )
+                        + f"; inserted {inserted} rows, pending {pending} bytes",
+                        flush=True,
+                    )
+                    if any(count <= 0 for count in phase_counts.values()):
+                        raise RuntimeError(
+                            f"load phase '{label}' inserted no rows: "
+                            f"{phase_counts}"
+                        )
+                    return phase_counts
+
+                run_load_phase("initial")
+                if args.clickhouse_reconnect:
+                    service_stopped = True
+                    try:
+                        run(["systemctl", "stop", args.clickhouse_service],
+                            timeout=30)
+                        print(
+                            f"ClickHouse stopped for "
+                            f"{args.clickhouse_outage_seconds} seconds",
+                            flush=True,
+                        )
+                        time.sleep(args.clickhouse_outage_seconds)
+                        run(["systemctl", "start", args.clickhouse_service],
+                            timeout=60)
+                        service_stopped = False
+                    finally:
+                        if service_stopped:
+                            run(["systemctl", "start", args.clickhouse_service],
+                                timeout=60)
+                    wait_for_clickhouse(database)
+                    clickhouse(["--query", "\n".join(
+                        f"TRUNCATE TABLE {database}.{table};"
+                        for table in tables.values())])
+                    print(
+                        "ClickHouse restarted and test tables truncated",
+                        flush=True,
+                    )
+                    run_load_phase("after ClickHouse restart")
                 deadline = time.monotonic() + 30
                 while time.monotonic() < deadline:
-                    log.flush()
-                    log.seek(0)
-                    log_text = log.read()
-                    counts = clickhouse(["--query",
-                        f"SELECT '{tables['forward_ok']}', count() FROM "
-                        f"{database}.{tables['forward_ok']} UNION ALL "
-                        f"SELECT '{tables['forward_error']}', count() FROM "
-                        f"{database}.{tables['forward_error']} UNION ALL "
-                        f"SELECT '{tables['otel']}', count() FROM "
-                        f"{database}.{tables['otel']} FORMAT TSV"])
-                    count_lines = [line for line in counts.splitlines() if line.strip()]
-                    if (
-                        len(count_lines) == len(tables)
-                        and all(int(line.split("\t")[1]) > 0 for line in count_lines)
-                    ):
-                        pending = [int(value) for value in re.findall(
-                            r"pending bytes (\d+)", log_text)]
-                        if not pending or all(value == 0 for value in pending[-8:]):
-                            break
+                    counts = table_counts(database, tables)
+                    if all(count > 0 for count in counts.values()):
+                        break
                     time.sleep(0.5)
                 else:
                     log.flush()
                     log.seek(0)
                     raise RuntimeError(
-                        f"expected rows were not inserted:\n{counts}\n"
+                        f"expected rows were not inserted: {counts}\n"
                         f"collector log:\n{log.read()[-8000:]}"
                     )
+                print(
+                    f"final result: inserted {sum(counts.values())} rows, "
+                    f"pending {pending_bytes_from_log(log)} bytes",
+                    flush=True,
+                )
                 metrics = metric_text(ports["metrics"])
                 if "# HELP" not in metrics and "# TYPE" not in metrics:
                     raise RuntimeError(

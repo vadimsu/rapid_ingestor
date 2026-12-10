@@ -50,6 +50,30 @@ During the sustained phase, plain Forward, TLS Forward, plain OTLP, and TLS
 OTLP traffic generators run concurrently. This keeps all listener paths
 active while backpressure and ClickHouse delivery are exercised.
 
+To exercise ClickHouse connection loss and recovery, use the opt-in
+reconnection case. The test first runs the configured generator phase to
+completion, waits three seconds, and records the row counts. It then stops and
+starts the `clickhouse-server` systemd service, waits for ClickHouse to become
+queryable, truncates the test tables, and repeats the same generator phase.
+This tests reconnection with sink connections still alive after the sources
+have stopped. It does not assume an exact row count because ClickHouse
+delivery is asynchronous:
+
+```sh
+python3 tests/system_test.py --duration 120 --clickhouse-reconnect
+```
+
+Each phase reports the inserted row total and the collector's currently
+pending parser bytes. Pending bytes are diagnostic because a generator may be
+stopped with a partially received message; they are not treated as an
+independent failure when ClickHouse row counts are present.
+
+The test waits five seconds before stopping ClickHouse and uses a five-second
+outage by default. Change the outage duration or service name with
+`--clickhouse-outage-seconds N` and `--clickhouse-service NAME`. This option
+requires permission to control the service and should not be used against a
+shared ClickHouse instance.
+
 Finite loads have a 600-second subprocess timeout by default. Increase or
 decrease it with `--load-timeout N`, for example when running one million
 records:
