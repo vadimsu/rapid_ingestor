@@ -67,9 +67,21 @@ Each phase reports the inserted row total and the collector's currently
 pending parser bytes. Pending bytes are diagnostic because a generator may be
 stopped with a partially received message; they are not treated as an
 independent failure when ClickHouse row counts are present.
-Finite-record phases also report inserted rows as a percentage of the
-generator-derived expected total. Duration phases report the expected total as
-unavailable because their delivered amount depends on runtime backpressure.
+Each phase extracts the final generated record totals from the traffic
+generators and reports inserted rows as a percentage of those totals. This
+also works for duration phases, where the generated amount depends on runtime
+backpressure.
+
+After generators stop, the collector remains running while the test polls
+ClickHouse row counts for thirty seconds by default. It prints progress when
+the inserted row count changes, including the expected generated total, so
+queued collector and ClickHouse sink data can be observed draining. Use
+`--drain-seconds N` to change this interval when testing under different load
+or storage conditions. Use `--wait-for-drain` instead to keep observing
+indefinitely; press Ctrl+C to finish the observation and continue the test.
+For finite runs, `--wait-until-expected` finishes the drain as soon as the
+collector row count reaches the generated total, while still respecting the
+drain timeout as a safety limit.
 
 Prometheus exporter output is not scraped or printed by default. Add
 `--print-prometheus` when the exporter payload is needed in the final report.

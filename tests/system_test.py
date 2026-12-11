@@ -61,69 +61,81 @@ def ensure_port_available(port: int) -> None:
 def run(command: list[str], *, timeout: int = 60) -> subprocess.CompletedProcess[str]:
     if VERBOSE:
         print("+", " ".join(command), flush=True)
-    output = {} if VERBOSE else {
-        "stdout": subprocess.DEVNULL,
-        "stderr": subprocess.DEVNULL,
-    }
-    return subprocess.run(
-        command, check=True, timeout=timeout, text=True, **output
+    result = subprocess.run(
+        command, check=True, timeout=timeout, text=True,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
     )
+    if VERBOSE and result.stdout:
+        print(result.stdout, end="", flush=True)
+    return result
 
 
-def run_parallel(commands: list[list[str]], *, timeout: int) -> None:
+def collect_process_output(processes: list[subprocess.Popen[str]]) -> list[str]:
+    outputs = []
+    for process in processes:
+        output, _ = process.communicate()
+        outputs.append(output or "")
+        if VERBOSE and output:
+            print(output, end="", flush=True)
+    return outputs
+
+
+def line_buffered_command(command: list[str]) -> list[str]:
+    if shutil.which("stdbuf"):
+        return ["stdbuf", "-oL", "-eL", *command]
+    return command
+
+
+def run_parallel(commands: list[list[str]], *, timeout: int) -> list[str]:
     if VERBOSE:
         print("starting parallel traffic generators:", flush=True)
         for command in commands:
             print("+", " ".join(command), flush=True)
-    output = {} if VERBOSE else {
-        "stdout": subprocess.DEVNULL,
-        "stderr": subprocess.DEVNULL,
-    }
     processes = [
-        subprocess.Popen(command, text=True, **output)
+        subprocess.Popen(line_buffered_command(command), text=True, stdout=subprocess.PIPE,
+                         stderr=subprocess.STDOUT)
         for command in commands
     ]
+    active = list(processes)
     deadline = time.monotonic() + timeout
     try:
-        while processes:
-            for process in processes:
+        while active:
+            for process in active.copy():
                 return_code = process.poll()
                 if return_code is None:
                     continue
-                processes.remove(process)
+                active.remove(process)
                 if return_code != 0:
                     raise subprocess.CalledProcessError(return_code, process.args)
-            if processes:
+            if active:
                 if time.monotonic() >= deadline:
                     raise subprocess.TimeoutExpired(
-                        processes[0].args, timeout
+                        active[0].args, timeout
                     )
                 time.sleep(0.1)
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-        for process in processes:
+        for process in active:
             process.terminate()
-        for process in processes:
+        for process in active:
             try:
                 process.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()
         raise
+    return collect_process_output(processes)
 
 
 def run_parallel_for_duration(
     commands: list[list[str]], *, duration: int
-) -> None:
+) -> list[str]:
     if VERBOSE:
         print("starting duration-based parallel traffic generators:", flush=True)
         for command in commands:
             print("+", " ".join(command), flush=True)
-    output = {} if VERBOSE else {
-        "stdout": subprocess.DEVNULL,
-        "stderr": subprocess.DEVNULL,
-    }
     processes = [
-        subprocess.Popen(command, text=True, **output)
+        subprocess.Popen(line_buffered_command(command), text=True, stdout=subprocess.PIPE,
+                         stderr=subprocess.STDOUT)
         for command in commands
     ]
     deadline = time.monotonic() + duration
@@ -144,6 +156,7 @@ def run_parallel_for_duration(
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()
+    return collect_process_output(processes)
 
 
 def clickhouse(args: list[str], *, database: str | None = None) -> str:
@@ -180,6 +193,33 @@ def table_counts(database: str, tables: dict[str, str]) -> dict[str, int]:
     return counts
 
 
+def drain_table_counts(
+    database: str, tables: dict[str, str], timeout: int | None,
+    expected: int, wait_until_expected: bool,
+) -> dict[str, int]:
+    deadline = None if timeout is None else time.monotonic() + timeout
+    previous = {}
+    counts = {}
+    try:
+        while deadline is None or time.monotonic() < deadline:
+            counts = table_counts(database, tables)
+            if counts != previous:
+                print(
+                    f"drain progress: inserted {sum(counts.values())} "
+                    f"rows expected {expected}",
+                    flush=True,
+                )
+                previous = counts
+            if wait_until_expected and sum(counts.values()) >= expected:
+                return counts
+            remaining = None if deadline is None else deadline - time.monotonic()
+            if remaining is None or remaining > 0:
+                time.sleep(1 if remaining is None else min(1, remaining))
+    except KeyboardInterrupt:
+        print("drain observation stopped by Ctrl+C", flush=True)
+    return counts
+
+
 def wait_for_clickhouse(database: str) -> None:
     deadline = time.monotonic() + 60
     while time.monotonic() < deadline:
@@ -204,6 +244,31 @@ def pending_bytes_from_log(log) -> int:
         if (match := re.search(r"pending bytes (\d+)", line))
     ]
     return sum(values)
+
+
+def generated_rows(outputs: list[str]) -> int:
+    total = 0
+    for output in outputs:
+        final_count = None
+        periodic_count = None
+        for line in output.splitlines():
+            match = re.search(r"final: messages=(\d+)", line)
+            if match:
+                final_count = int(match.group(1))
+                continue
+            match = re.search(r"final: batches=(\d+)", line)
+            if match:
+                final_count = int(match.group(1))
+                continue
+            match = re.search(r"total: messages=(\d+)", line)
+            if match:
+                periodic_count = int(match.group(1))
+                continue
+            match = re.search(r"total: batches=(\d+)", line)
+            if match:
+                periodic_count = int(match.group(1))
+        total += final_count if final_count is not None else (periodic_count or 0)
+    return total
 
 
 def write_certificates(directory: Path) -> tuple[Path, Path, Path, Path, Path]:
@@ -407,7 +472,8 @@ def metric_text(port: int) -> str:
 
 def print_final_report(log, metrics: str | None, database: str,
                        tables: dict[str, str],
-                       expected_rows: int | None) -> None:
+                       generated_rows_count: int | None,
+                       include_summary: bool = True) -> None:
     log.flush()
     log.seek(0)
     stats = [
@@ -416,36 +482,45 @@ def print_final_report(log, metrics: str | None, database: str,
         if line.startswith("Listener ")
     ]
 
-    print("\n=== FINAL CLICKHOUSE ROW COUNTS ===")
     final_counts = {}
     for name, table in tables.items():
         count = clickhouse(["--query",
             f"SELECT count() FROM {database}.{table} FORMAT TSV"]).strip()
         final_counts[name] = int(count)
-        print(f"{name} ({database}.{table}): {count}")
     inserted = sum(final_counts.values())
-    if expected_rows is None:
-        print(f"inserted {inserted} rows; expected n/a")
-    else:
-        percentage = 100.0 * inserted / expected_rows if expected_rows else 0.0
-        print(
-            f"inserted {inserted} rows / expected {expected_rows} "
-            f"({percentage:.1f}%)"
-        )
+    if include_summary:
+        print("\n=== FINAL RESULT ===")
+        if generated_rows_count is None:
+            print("generator counters: unavailable")
+            print(f"collector counters: {inserted}")
+            print("inserted/generated: n/a")
+        else:
+            percentage = (
+                100.0 * inserted / generated_rows_count
+                if generated_rows_count else 0.0
+            )
+            print(f"generator counters: {generated_rows_count}")
+            print(f"collector counters: {inserted}")
+            print(f"inserted/generated: {percentage:.1f}%")
 
-    print("\n=== SAMPLE ROWS (up to 5 per table) ===")
-    for name, table in tables.items():
-        rows = clickhouse(["--query",
-            f"SELECT * FROM {database}.{table} LIMIT 5 FORMAT TSV"]).rstrip()
-        print(f"[{name} ({database}.{table})]")
-        print(rows if rows else "<empty>")
+    if VERBOSE:
+        print("\n=== FINAL CLICKHOUSE ROW COUNTS ===")
+        for name, count in final_counts.items():
+            print(f"{name}: {count}")
 
-    print("\n=== COLLECTOR STATS ===")
-    if stats:
-        for line in stats[-len(tables) * 2:]:
-            print(line)
-    else:
-        print("<no listener statistics captured>")
+        print("\n=== SAMPLE ROWS (up to 5 per table) ===")
+        for name, table in tables.items():
+            rows = clickhouse(["--query",
+                f"SELECT * FROM {database}.{table} LIMIT 5 FORMAT TSV"]).rstrip()
+            print(f"[{name}]")
+            print(rows if rows else "<empty>")
+
+        print("\n=== COLLECTOR STATS ===")
+        if stats:
+            for line in stats[-len(tables) * 2:]:
+                print(line)
+        else:
+            print("<no listener statistics captured>")
 
     if metrics is not None:
         print("\n=== PROMETHEUS METRICS ===")
@@ -494,6 +569,22 @@ def main() -> None:
         help="maximum seconds for the finite sustained load phase (default: 600)",
     )
     parser.add_argument(
+        "--drain-seconds",
+        type=int,
+        default=30,
+        help="seconds to observe row counts after generators stop (default: 30)",
+    )
+    parser.add_argument(
+        "--wait-for-drain",
+        action="store_true",
+        help="observe row counts indefinitely after generators stop; finish with Ctrl+C",
+    )
+    parser.add_argument(
+        "--wait-until-expected",
+        action="store_true",
+        help="finish draining when collector rows reach the generated total",
+    )
+    parser.add_argument(
         "--clickhouse-reconnect",
         action="store_true",
         help="stop and restart ClickHouse while traffic is running",
@@ -530,6 +621,8 @@ def main() -> None:
         parser.error("--duration must be greater than zero")
     if args.load_timeout <= 0:
         parser.error("--load-timeout must be greater than zero")
+    if args.drain_seconds <= 0:
+        parser.error("--drain-seconds must be greater than zero")
     if args.clickhouse_outage_seconds <= 0:
         parser.error("--clickhouse-outage-seconds must be greater than zero")
     for executable in (args.collector, args.forward_generator, args.otel_generator):
@@ -594,29 +687,32 @@ def main() -> None:
             collector = subprocess.Popen(
                 collector_command,
                 stdout=log, stderr=subprocess.STDOUT, text=True,
+                start_new_session=True,
             )
             print('collector is now running')
             try:
                 for port in ports.values():
                     wait_for_port(port, collector, log)
                     print('port ',port,' is open')
-                run([str(args.forward_generator), "--host", "127.0.0.1",
+                smoke_outputs = []
+                smoke_outputs.append(run([str(args.forward_generator), "--host", "127.0.0.1",
                      "--port", str(ports["forward_plain"]), "--status-values", "error,ok",
-                     "--entries-per-batch", "10", "--batches", "20", *SEASTAR_OPTIONS])
-                run([str(args.forward_generator), "--host", "127.0.0.1",
+                     "--entries-per-batch", "10", "--batches", "20", *SEASTAR_OPTIONS]).stdout)
+                smoke_outputs.append(run([str(args.forward_generator), "--host", "127.0.0.1",
                      "--port", str(ports["forward_tls"]), "--status-values", "error,ok",
                      "--tls-ca", str(ca), "--tls-cert", str(client_crt),
                      "--tls-key", str(client_key), "--entries-per-batch", "10",
-                     "--batches", "20", *SEASTAR_OPTIONS])
+                     "--batches", "20", *SEASTAR_OPTIONS]).stdout)
                 for signl in ("traces", "metrics", "logs"):
-                    run([str(args.otel_generator), "--host", "127.0.0.1",
+                    smoke_outputs.append(run([str(args.otel_generator), "--host", "127.0.0.1",
                          "--port", str(ports["otel_plain"]), "--signal", signl,
-                         "--batches", "5", *SEASTAR_OPTIONS])
-                    run([str(args.otel_generator), "--host", "127.0.0.1",
+                         "--batches", "5", *SEASTAR_OPTIONS]).stdout)
+                    smoke_outputs.append(run([str(args.otel_generator), "--host", "127.0.0.1",
                          "--port", str(ports["otel_tls"]), "--signal", signl,
                          "--tls-ca", str(ca), "--tls-cert", str(client_crt),
                          "--tls-key", str(client_key), "--batches", "5",
-                         *SEASTAR_OPTIONS])
+                         *SEASTAR_OPTIONS]).stdout)
+                smoke_generated = generated_rows(smoke_outputs)
                 load_command = [
                     str(args.forward_generator), "--host", "127.0.0.1",
                     "--port", str(ports["forward_plain"]), "--status-values", "error,ok",
@@ -633,17 +729,6 @@ def main() -> None:
                     otel_batches = 0
                 else:
                     otel_batches = max(1, args.records)
-                generator_cores = 8
-                smoke_expected = (
-                    2 * generator_cores * 20 * 10
-                    + 2 * generator_cores * 3 * 5
-                )
-                load_expected = None
-                if args.duration is None:
-                    load_expected = (
-                        2 * generator_cores * 2 * batches * 50
-                        + 2 * generator_cores * otel_batches
-                    )
                 parallel_commands = [
                     [*load_command, *SEASTAR_OPTIONS],
                     [
@@ -670,48 +755,54 @@ def main() -> None:
                         "--tls-key", str(client_key), *SEASTAR_OPTIONS,
                     ],
                 ]
-                def run_load_phase(
-                    label: str, expected_rows: int | None
-                ) -> dict[str, int]:
+                def run_load_phase(label: str) -> tuple[dict[str, int], int]:
                     print(f"starting load phase: {label}", flush=True)
                     if args.duration is not None:
-                        run_parallel_for_duration(
+                        outputs = run_parallel_for_duration(
                             parallel_commands, duration=args.duration
                         )
                     else:
-                        run_parallel(parallel_commands, timeout=load_timeout)
-                    time.sleep(3)
-                    phase_counts = table_counts(database, tables)
-                    inserted = sum(phase_counts.values())
-                    pending = pending_bytes_from_log(log)
-                    print(
-                        f"rows after load phase '{label}': "
-                        + ", ".join(
-                            f"{name}={count}"
-                            for name, count in phase_counts.items()
+                        outputs = run_parallel(
+                            parallel_commands, timeout=load_timeout
                         )
-                        + f"; inserted {inserted} rows"
-                        + (
-                            f" / expected {expected_rows} "
-                            f"({100.0 * inserted / expected_rows:.1f}%)"
-                            if expected_rows is not None and expected_rows > 0
-                            else " / expected n/a"
+                    generated = generated_rows(outputs)
+                    drain_timeout = None if args.wait_for_drain else args.drain_seconds
+                    if VERBOSE:
+                        print(
+                            "waiting indefinitely for ingestion to drain; "
+                            "press Ctrl+C to continue"
+                            if drain_timeout is None
+                            else f"waiting {drain_timeout} seconds for ingestion to drain",
+                            flush=True,
                         )
-                        + f", pending {pending} bytes",
-                        flush=True,
+                    phase_counts = drain_table_counts(
+                        database,
+                        tables,
+                        drain_timeout,
+                        generated + (smoke_generated if label == "initial" else 0),
+                        args.wait_until_expected,
                     )
                     if any(count <= 0 for count in phase_counts.values()):
                         raise RuntimeError(
                             f"load phase '{label}' inserted no rows: "
                             f"{phase_counts}"
                         )
-                    return phase_counts
+                    return phase_counts, generated
 
-                initial_expected = (
-                    smoke_expected + load_expected
-                    if load_expected is not None else None
-                )
-                run_load_phase("initial", initial_expected)
+                initial_counts, initial_load_generated = run_load_phase("initial")
+                initial_generated = smoke_generated + initial_load_generated
+                initial_inserted = sum(initial_counts.values())
+                if args.clickhouse_reconnect:
+                    print(
+                        f"generator counters: {initial_generated}\n"
+                        f"collector counters: {initial_inserted}\n"
+                        f"inserted/generated: "
+                        + (
+                            f"{100.0 * initial_inserted / initial_generated:.1f}%"
+                            if initial_generated else "n/a"
+                        ),
+                        flush=True,
+                    )
                 if args.clickhouse_reconnect:
                     service_stopped = True
                     try:
@@ -738,22 +829,19 @@ def main() -> None:
                         "ClickHouse restarted and test tables truncated",
                         flush=True,
                     )
-                    reconnect_counts = run_load_phase(
-                        "after ClickHouse restart", load_expected
+                    reconnect_counts, reconnect_generated = run_load_phase(
+                        "after ClickHouse restart"
                     )
                     reconnect_inserted = sum(reconnect_counts.values())
                     print(
-                        "rows inserted after reconnect: "
-                        + ", ".join(
-                            f"{name}={count}"
-                            for name, count in reconnect_counts.items()
-                        )
-                        + f"; total={reconnect_inserted}"
+                        f"after reconnect generator counters: "
+                        f"{reconnect_generated}\n"
+                        f"after reconnect collector counters: "
+                        f"{reconnect_inserted}\n"
+                        f"after reconnect inserted/generated: "
                         + (
-                            f" / expected {load_expected} "
-                            f"({100.0 * reconnect_inserted / load_expected:.1f}%)"
-                            if load_expected is not None and load_expected > 0
-                            else " / expected n/a"
+                            f"{100.0 * reconnect_inserted / reconnect_generated:.1f}%"
+                            if reconnect_generated else "n/a"
                         ),
                         flush=True,
                     )
@@ -782,12 +870,13 @@ def main() -> None:
                         raise RuntimeError(
                             "Prometheus endpoint returned no Prometheus exposition data"
                         )
-                final_expected = (
-                    load_expected if args.clickhouse_reconnect
-                    else initial_expected
+                final_generated = (
+                    reconnect_generated if args.clickhouse_reconnect
+                    else initial_generated
                 )
                 print_final_report(
-                    log, metrics, database, tables, final_expected
+                    log, metrics, database, tables, final_generated,
+                    include_summary=not args.clickhouse_reconnect,
                 )
                 if collector.poll() is not None:
                     raise RuntimeError("collector exited during system test")

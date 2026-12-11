@@ -385,13 +385,32 @@ int main(int argc, char** argv) {
 
         auto workers = seastar::make_lw_shared<seastar::sharded<Worker>>();
         co_await workers->start();
+        auto last = seastar::make_lw_shared<Stats>();
+        seastar::timer<> stats_timer;
+        stats_timer.set_callback([workers, last] {
+            (void)workers->map_reduce(
+                seastar::adder<Stats>(), &Worker::get_stats).then(
+                [last](Stats stats) {
+                    fmt::print("total: batches={} bytes={}  "
+                        "(delta: batches/s={} bytes/s={})\n",
+                        stats.batches, stats.bytes,
+                        stats.batches - last->batches,
+                        stats.bytes - last->bytes);
+                    *last = stats;
+                });
+        });
+        stats_timer.arm_periodic(std::chrono::seconds(1));
         co_await workers->invoke_on_all(
             [target, signal, connections, batches, rate,
              tls_credentials, tls_server_name](Worker& worker) {
                 return worker.run(target, signal, connections, batches, rate,
                     tls_credentials, tls_server_name);
-            }).finally([workers] {
-                return workers->stop();
             });
+        stats_timer.cancel();
+        auto final_stats = co_await workers->map_reduce(
+                seastar::adder<Stats>(), &Worker::get_stats);
+        fmt::print("final: batches={} bytes={}\n",
+            final_stats.batches, final_stats.bytes);
+        co_await workers->stop();
     });
 }

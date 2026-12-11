@@ -271,6 +271,10 @@ int main(int argc, char** argv) {
         }
         co_await std::move(run_fut);
         stats_timer.cancel();
+        auto final_stats = co_await workers->map_reduce(
+            seastar::adder<Stats>(), &Worker::getStats);
+        fmt::print("final: messages={} batches={} bytes={}\n",
+            final_stats.messages, final_stats.batches, final_stats.bytes);
         co_await workers->stop();
     });
 }
