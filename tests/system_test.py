@@ -24,6 +24,7 @@ import traceback
 
 tables = dict()
 database = None
+VERBOSE = False
 
 def signal_handler(signum, frame):
     sig_name = signal.Signals(signum).name
@@ -58,15 +59,30 @@ def ensure_port_available(port: int) -> None:
 
 
 def run(command: list[str], *, timeout: int = 60) -> subprocess.CompletedProcess[str]:
-    print("+", " ".join(command), flush=True)
-    return subprocess.run(command, check=True, timeout=timeout, text=True)
+    if VERBOSE:
+        print("+", " ".join(command), flush=True)
+    output = {} if VERBOSE else {
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+    }
+    return subprocess.run(
+        command, check=True, timeout=timeout, text=True, **output
+    )
 
 
 def run_parallel(commands: list[list[str]], *, timeout: int) -> None:
-    print("starting parallel traffic generators:", flush=True)
-    for command in commands:
-        print("+", " ".join(command), flush=True)
-    processes = [subprocess.Popen(command, text=True) for command in commands]
+    if VERBOSE:
+        print("starting parallel traffic generators:", flush=True)
+        for command in commands:
+            print("+", " ".join(command), flush=True)
+    output = {} if VERBOSE else {
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+    }
+    processes = [
+        subprocess.Popen(command, text=True, **output)
+        for command in commands
+    ]
     deadline = time.monotonic() + timeout
     try:
         while processes:
@@ -98,10 +114,18 @@ def run_parallel(commands: list[list[str]], *, timeout: int) -> None:
 def run_parallel_for_duration(
     commands: list[list[str]], *, duration: int
 ) -> None:
-    print("starting duration-based parallel traffic generators:", flush=True)
-    for command in commands:
-        print("+", " ".join(command), flush=True)
-    processes = [subprocess.Popen(command, text=True) for command in commands]
+    if VERBOSE:
+        print("starting duration-based parallel traffic generators:", flush=True)
+        for command in commands:
+            print("+", " ".join(command), flush=True)
+    output = {} if VERBOSE else {
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+    }
+    processes = [
+        subprocess.Popen(command, text=True, **output)
+        for command in commands
+    ]
     deadline = time.monotonic() + duration
     try:
         while time.monotonic() < deadline:
@@ -381,8 +405,9 @@ def metric_text(port: int) -> str:
         return response.read().decode()
 
 
-def print_final_report(log, metrics: str, database: str,
-                       tables: dict[str, str]) -> None:
+def print_final_report(log, metrics: str | None, database: str,
+                       tables: dict[str, str],
+                       expected_rows: int | None) -> None:
     log.flush()
     log.seek(0)
     stats = [
@@ -392,10 +417,21 @@ def print_final_report(log, metrics: str, database: str,
     ]
 
     print("\n=== FINAL CLICKHOUSE ROW COUNTS ===")
+    final_counts = {}
     for name, table in tables.items():
         count = clickhouse(["--query",
             f"SELECT count() FROM {database}.{table} FORMAT TSV"]).strip()
+        final_counts[name] = int(count)
         print(f"{name} ({database}.{table}): {count}")
+    inserted = sum(final_counts.values())
+    if expected_rows is None:
+        print(f"inserted {inserted} rows; expected n/a")
+    else:
+        percentage = 100.0 * inserted / expected_rows if expected_rows else 0.0
+        print(
+            f"inserted {inserted} rows / expected {expected_rows} "
+            f"({percentage:.1f}%)"
+        )
 
     print("\n=== SAMPLE ROWS (up to 5 per table) ===")
     for name, table in tables.items():
@@ -411,16 +447,23 @@ def print_final_report(log, metrics: str, database: str,
     else:
         print("<no listener statistics captured>")
 
-    print("\n=== PROMETHEUS METRICS ===")
-    print(metrics.rstrip())
-    print()
+    if metrics is not None:
+        print("\n=== PROMETHEUS METRICS ===")
+        print(metrics.rstrip())
+        print()
 
 
 def main() -> None:
     global tables
     global database
+    global VERBOSE
     signal.signal(signal.SIGTERM, signal_handler)
     parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "-v", "--verbose",
+        action="store_true",
+        help="show traffic-generator and command output",
+    )
     parser.add_argument("--collector", type=Path,
                         default=ROOT / "build/bin/rapid_ingestor")
     parser.add_argument("--forward-generator", type=Path,
@@ -466,6 +509,11 @@ def main() -> None:
         default="clickhouse-server",
         help="systemd service used by --clickhouse-reconnect",
     )
+    parser.add_argument(
+        "--print-prometheus",
+        action="store_true",
+        help="scrape and print the Prometheus exporter output",
+    )
     for option, description in (
         ("forward-port", "plain Forward listener port"),
         ("forward-tls-port", "TLS Forward listener port"),
@@ -475,6 +523,7 @@ def main() -> None:
     ):
         parser.add_argument(f"--{option}", type=int, default=0, help=description)
     args = parser.parse_args()
+    VERBOSE = args.verbose
     if args.records is not None and args.records <= 0:
         parser.error("--records must be greater than zero")
     if args.duration is not None and args.duration <= 0:
@@ -584,6 +633,17 @@ def main() -> None:
                     otel_batches = 0
                 else:
                     otel_batches = max(1, args.records)
+                generator_cores = 8
+                smoke_expected = (
+                    2 * generator_cores * 20 * 10
+                    + 2 * generator_cores * 3 * 5
+                )
+                load_expected = None
+                if args.duration is None:
+                    load_expected = (
+                        2 * generator_cores * 2 * batches * 50
+                        + 2 * generator_cores * otel_batches
+                    )
                 parallel_commands = [
                     [*load_command, *SEASTAR_OPTIONS],
                     [
@@ -610,7 +670,9 @@ def main() -> None:
                         "--tls-key", str(client_key), *SEASTAR_OPTIONS,
                     ],
                 ]
-                def run_load_phase(label: str) -> dict[str, int]:
+                def run_load_phase(
+                    label: str, expected_rows: int | None
+                ) -> dict[str, int]:
                     print(f"starting load phase: {label}", flush=True)
                     if args.duration is not None:
                         run_parallel_for_duration(
@@ -628,7 +690,14 @@ def main() -> None:
                             f"{name}={count}"
                             for name, count in phase_counts.items()
                         )
-                        + f"; inserted {inserted} rows, pending {pending} bytes",
+                        + f"; inserted {inserted} rows"
+                        + (
+                            f" / expected {expected_rows} "
+                            f"({100.0 * inserted / expected_rows:.1f}%)"
+                            if expected_rows is not None and expected_rows > 0
+                            else " / expected n/a"
+                        )
+                        + f", pending {pending} bytes",
                         flush=True,
                     )
                     if any(count <= 0 for count in phase_counts.values()):
@@ -638,7 +707,11 @@ def main() -> None:
                         )
                     return phase_counts
 
-                run_load_phase("initial")
+                initial_expected = (
+                    smoke_expected + load_expected
+                    if load_expected is not None else None
+                )
+                run_load_phase("initial", initial_expected)
                 if args.clickhouse_reconnect:
                     service_stopped = True
                     try:
@@ -665,7 +738,25 @@ def main() -> None:
                         "ClickHouse restarted and test tables truncated",
                         flush=True,
                     )
-                    run_load_phase("after ClickHouse restart")
+                    reconnect_counts = run_load_phase(
+                        "after ClickHouse restart", load_expected
+                    )
+                    reconnect_inserted = sum(reconnect_counts.values())
+                    print(
+                        "rows inserted after reconnect: "
+                        + ", ".join(
+                            f"{name}={count}"
+                            for name, count in reconnect_counts.items()
+                        )
+                        + f"; total={reconnect_inserted}"
+                        + (
+                            f" / expected {load_expected} "
+                            f"({100.0 * reconnect_inserted / load_expected:.1f}%)"
+                            if load_expected is not None and load_expected > 0
+                            else " / expected n/a"
+                        ),
+                        flush=True,
+                    )
                 deadline = time.monotonic() + 30
                 while time.monotonic() < deadline:
                     counts = table_counts(database, tables)
@@ -684,12 +775,20 @@ def main() -> None:
                     f"pending {pending_bytes_from_log(log)} bytes",
                     flush=True,
                 )
-                metrics = metric_text(ports["metrics"])
-                if "# HELP" not in metrics and "# TYPE" not in metrics:
-                    raise RuntimeError(
-                        "Prometheus endpoint returned no Prometheus exposition data"
-                    )
-                print_final_report(log, metrics, database, tables)
+                metrics = None
+                if args.print_prometheus:
+                    metrics = metric_text(ports["metrics"])
+                    if "# HELP" not in metrics and "# TYPE" not in metrics:
+                        raise RuntimeError(
+                            "Prometheus endpoint returned no Prometheus exposition data"
+                        )
+                final_expected = (
+                    load_expected if args.clickhouse_reconnect
+                    else initial_expected
+                )
+                print_final_report(
+                    log, metrics, database, tables, final_expected
+                )
                 if collector.poll() is not None:
                     raise RuntimeError("collector exited during system test")
             finally:

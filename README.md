@@ -67,6 +67,15 @@ Each phase reports the inserted row total and the collector's currently
 pending parser bytes. Pending bytes are diagnostic because a generator may be
 stopped with a partially received message; they are not treated as an
 independent failure when ClickHouse row counts are present.
+Finite-record phases also report inserted rows as a percentage of the
+generator-derived expected total. Duration phases report the expected total as
+unavailable because their delivered amount depends on runtime backpressure.
+
+Prometheus exporter output is not scraped or printed by default. Add
+`--print-prometheus` when the exporter payload is needed in the final report.
+
+Traffic-generator progress output is also suppressed by default. Add
+`--verbose` (or `-v`) to print generator totals and command output.
 
 The test waits five seconds before stopping ClickHouse and uses a five-second
 outage by default. Change the outage duration or service name with
