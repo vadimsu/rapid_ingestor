@@ -118,6 +118,9 @@ private:
 	void addColumns(const StackLogFrame& frame);
 
 	seastar::future<> flush();
+	seastar::future<> onFlushTimer();
+	seastar::future<> reconnect();
+	void scheduleReconnect();
 
 	seastar::sstring _table;
 	SinkMode _mode;
@@ -144,6 +147,11 @@ private:
 	uint64_t _rowsInserted = 0;
 	bool _flushInProgress = false;
 	seastar::condition_variable _capacityAvailable;
+	ClickHouseNative::ColumnBatch _retryBatch;
+	size_t _retryRows = 0;
+	std::chrono::milliseconds _reconnectBackoff{1000};
+	std::chrono::steady_clock::time_point _nextReconnectAttempt{};
+	bool _reconnectInProgress = false;
 };
 
 } // namespace RapidIngestor

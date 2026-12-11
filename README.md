@@ -50,6 +50,51 @@ During the sustained phase, plain Forward, TLS Forward, plain OTLP, and TLS
 OTLP traffic generators run concurrently. This keeps all listener paths
 active while backpressure and ClickHouse delivery are exercised.
 
+To exercise ClickHouse connection loss and recovery, use the opt-in
+reconnection case. The test first runs the configured generator phase to
+completion, waits three seconds, and records the row counts. It then stops and
+starts the `clickhouse-server` systemd service, waits for ClickHouse to become
+queryable, truncates the test tables, and repeats the same generator phase.
+This tests reconnection with sink connections still alive after the sources
+have stopped. It does not assume an exact row count because ClickHouse
+delivery is asynchronous:
+
+```sh
+python3 tests/system_test.py --duration 120 --clickhouse-reconnect
+```
+
+Each phase reports the inserted row total and the collector's currently
+pending parser bytes. Pending bytes are diagnostic because a generator may be
+stopped with a partially received message; they are not treated as an
+independent failure when ClickHouse row counts are present.
+Each phase extracts the final generated record totals from the traffic
+generators and reports inserted rows as a percentage of those totals. This
+also works for duration phases, where the generated amount depends on runtime
+backpressure.
+
+After generators stop, the collector remains running while the test polls
+ClickHouse row counts for thirty seconds by default. It prints progress when
+the inserted row count changes, including the expected generated total, so
+queued collector and ClickHouse sink data can be observed draining. Use
+`--drain-seconds N` to change this interval when testing under different load
+or storage conditions. Use `--wait-for-drain` instead to keep observing
+indefinitely; press Ctrl+C to finish the observation and continue the test.
+For finite runs, `--wait-until-expected` finishes the drain as soon as the
+collector row count reaches the generated total, while still respecting the
+drain timeout as a safety limit.
+
+Prometheus exporter output is not scraped or printed by default. Add
+`--print-prometheus` when the exporter payload is needed in the final report.
+
+Traffic-generator progress output is also suppressed by default. Add
+`--verbose` (or `-v`) to print generator totals and command output.
+
+The test waits five seconds before stopping ClickHouse and uses a five-second
+outage by default. Change the outage duration or service name with
+`--clickhouse-outage-seconds N` and `--clickhouse-service NAME`. This option
+requires permission to control the service and should not be used against a
+shared ClickHouse instance.
+
 Finite loads have a 600-second subprocess timeout by default. Increase or
 decrease it with `--load-timeout N`, for example when running one million
 records:

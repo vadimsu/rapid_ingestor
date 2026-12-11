@@ -43,6 +43,9 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include <memory>
+#include "rapid_ingestor_sink_tcp_connection.hh"
+#include "rapid_ingestor_sink_tls_connection.hh"
 
 namespace RapidIngestor {
 namespace ClickHouseNative {
@@ -207,10 +210,12 @@ struct ColumnBatch {
 	ColumnBatch(ColumnBatch&& other){
 		columns.swap(other.columns);
 		rows = other.rows;
+		other.rows = 0;
 	}
 	ColumnBatch& operator=(ColumnBatch&& other){
 		columns.swap(other.columns);
 		rows = other.rows;
+		other.rows = 0;
 		return *this;
 	}
 };
@@ -289,48 +294,55 @@ inline Column makeUInt64Column(seastar::sstring name, seastar::sstring type, std
 class ClickHouseNativeConnection : public seastar::enable_lw_shared_from_this<ClickHouseNativeConnection> {
 public:
 	static seastar::future<seastar::lw_shared_ptr<ClickHouseNativeConnection>> connect(
+			RapidIngestor::SinkConnectionTransport& transport,
+			seastar::sstring dbname, seastar::sstring username,
+			seastar::sstring password) {
+		auto socket = co_await transport.connect();
+		auto conn = seastar::make_lw_shared<ClickHouseNativeConnection>(
+			std::move(socket));
+		std::exception_ptr handshake_error;
+		try {
+			co_await conn->handshake(dbname, username, password);
+		} catch (...) {
+			handshake_error = std::current_exception();
+		}
+		if (handshake_error) {
+			try {
+				co_await conn->close();
+			} catch (...) {
+			}
+			std::rethrow_exception(handshake_error);
+		}
+		co_return conn;
+	}
+
+	static seastar::future<seastar::lw_shared_ptr<ClickHouseNativeConnection>> connect(
 			seastar::sstring host, seastar::sstring port, seastar::sstring dbname,
 			seastar::sstring username, seastar::sstring password,
 			bool tls = false, seastar::sstring tls_ca = {},
 			seastar::sstring tls_cert = {}, seastar::sstring tls_key = {},
 			seastar::sstring tls_server_name = {}) {
-		auto addr = seastar::socket_address(seastar::ipv4_addr(
-				std::string(host.c_str(), host.size()), static_cast<uint16_t>(atoi(port.c_str()))));
-		seastar::connected_socket fd;
-		if (!tls) {
-			fd = co_await seastar::connect(addr);
-			fd.set_nodelay(true);
+		std::unique_ptr<RapidIngestor::SinkConnectionTransport> transport;
+		if (tls) {
+			transport = std::make_unique<RapidIngestor::SinkTlsConnection>(
+				host, static_cast<uint16_t>(atoi(port.c_str())), tls_ca,
+				tls_cert, tls_key, tls_server_name);
 		} else {
-			if (tls_cert.empty() != tls_key.empty()) {
-				throw std::invalid_argument(
-					"ClickHouse TLS certificate and key must be provided together");
-			}
-			auto credentials = seastar::make_shared<
-				seastar::tls::certificate_credentials>();
-			if (tls_ca.empty()) {
-				co_await credentials->set_system_trust();
-			} else {
-				co_await credentials->set_x509_trust_file(
-					tls_ca, seastar::tls::x509_crt_format::PEM);
-			}
-			if (!tls_cert.empty()) {
-				co_await credentials->set_x509_key_file(
-					tls_cert, tls_key, seastar::tls::x509_crt_format::PEM);
-			}
-			if (tls_server_name.empty()) {
-				tls_server_name = host;
-			}
-			fd = co_await seastar::tls::connect(
-				credentials, addr, std::move(tls_server_name));
+			transport = std::make_unique<RapidIngestor::SinkTcpConnection>(
+				host, static_cast<uint16_t>(atoi(port.c_str())));
 		}
-		auto conn = seastar::make_lw_shared<ClickHouseNativeConnection>(std::move(fd));
-		co_await conn->handshake(dbname, username, password);
-		co_return conn;
+		co_return co_await connect(*transport, std::move(dbname),
+			std::move(username), std::move(password));
 	}
 
 	explicit ClickHouseNativeConnection(seastar::connected_socket fd)
-		: _fd(std::move(fd)), _in(_fd.input()), _out(_fd.output()) {
-	}
+		: ClickHouseNativeConnection(
+			seastar::make_lw_shared<RapidIngestor::SinkConnection>(
+				std::move(fd))) {}
+
+	explicit ClickHouseNativeConnection(
+			seastar::lw_shared_ptr<RapidIngestor::SinkConnection> connection)
+		: _connection(std::move(connection)) {}
 
 	seastar::future<> close() {
 		// Keep the connection (and its streams) alive for the duration of the
@@ -338,9 +350,8 @@ public:
 		// as this call is issued (e.g. a continuation chain releasing its
 		// lw_shared_ptr right after kicking off close()).
 		auto self = shared_from_this();
-		return _out.close().then_wrapped([self] (seastar::future<> f) {
-			f.ignore_ready_future();
-			return self->_in.close();
+		return _connection->close().then_wrapped([self] (seastar::future<> f) {
+			return f;
 		});
 	}
 
@@ -351,8 +362,8 @@ public:
 		std::string buf;
 		appendQueryPacket(buf, nextQueryId(), query);
 		appendEmptyDataMarker(buf);
-		co_await _out.write(buf);
-		co_await _out.flush();
+		co_await _connection->send(std::move(buf));
+		co_await _connection->flush();
 		co_await drainResponses(outRows);
 	}
 
@@ -378,7 +389,7 @@ public:
 	// Block sent for it, in order - this generalizes what used to be a
 	// hardcoded (event UInt64, payload String) shape to whatever columns the
 	// caller built with makeStringColumn()/makeUInt64Column().
-	seastar::future<> insertRows(seastar::sstring table, ColumnBatch batch) {
+	seastar::future<> insertRows(seastar::sstring table, ColumnBatch& batch) {
 		if (batch.empty()) {
 			co_return;
 		}
@@ -394,8 +405,8 @@ public:
 		queryBuf.reserve(queryText.size() + 32);
 		appendQueryPacket(queryBuf, nextQueryId(), queryText);
 		appendEmptyDataMarker(queryBuf);
-		co_await _out.write(queryBuf);
-		co_await _out.flush();
+		co_await _connection->send(std::move(queryBuf));
+		co_await _connection->flush();
 
 		// Drain metadata packets until the schema Data block (a header block:
 		// columns present, 0 rows). We already know the target shape matches
@@ -440,15 +451,19 @@ public:
 			putString(dataBuf, col.type);
 			col.encode(dataBuf);
 		}
-		co_await _out.write(dataBuf);
+		co_await _connection->send(std::move(dataBuf));
 
 		std::string endBuf;
 		endBuf.reserve(16);
 		appendEmptyDataMarker(endBuf);
-		co_await _out.write(endBuf);
-		co_await _out.flush();
+		co_await _connection->send(std::move(endBuf));
+		co_await _connection->flush();
 
 		co_await drainResponses(nullptr);
+	}
+
+	seastar::future<> insertRows(seastar::sstring table, ColumnBatch&& batch) {
+		co_await insertRows(std::move(table), batch);
 	}
 
 private:
@@ -457,9 +472,7 @@ private:
 		std::vector<std::vector<seastar::sstring>> rows;
 	};
 
-	seastar::connected_socket _fd;
-	seastar::input_stream<char> _in;
-	seastar::output_stream<char> _out;
+	seastar::lw_shared_ptr<RapidIngestor::SinkConnection> _connection;
 
 	// Query IDs must be unique across the whole server, not just this
 	// connection: each shard owns its own sink/connection, so a per-connection
@@ -511,8 +524,8 @@ private:
 		putString(buf, dbname);
 		putString(buf, username);
 		putString(buf, password);
-		co_await _out.write(buf);
-		co_await _out.flush();
+		co_await _connection->send(std::move(buf));
+		co_await _connection->flush();
 
 		auto packetType = co_await getVarUInt();
 		if (packetType == static_cast<uint64_t>(ServerPacket::Exception)) {
@@ -535,7 +548,7 @@ private:
 		auto name = co_await getString();
 		auto message = co_await getString();
 		co_await getString(); // stack_trace
-		co_await _in.read_exactly(1); // has_nested (obsolete)
+		co_await _connection->input().read_exactly(1); // has_nested (obsolete)
 		throw ClickHouseServerException(code, std::string(name.c_str(), name.size()) +
 				": " + std::string(message.c_str(), message.size()));
 	}
@@ -551,9 +564,9 @@ private:
 				co_await getVarUInt();
 				co_await getVarUInt();
 				co_await getVarUInt();
-				co_await _in.read_exactly(1);
+				co_await _connection->input().read_exactly(1);
 				co_await getVarUInt();
-				co_await _in.read_exactly(1);
+				co_await _connection->input().read_exactly(1);
 				break;
 			case static_cast<uint64_t>(ServerPacket::Log):
 			case static_cast<uint64_t>(ServerPacket::ProfileEvents):
@@ -603,9 +616,9 @@ private:
 					co_await getVarUInt();
 					co_await getVarUInt();
 					co_await getVarUInt();
-					co_await _in.read_exactly(1);
+					co_await _connection->input().read_exactly(1);
 					co_await getVarUInt();
-					co_await _in.read_exactly(1);
+					co_await _connection->input().read_exactly(1);
 					break;
 				case static_cast<uint64_t>(ServerPacket::TableColumns):
 					co_await getString();
@@ -633,7 +646,7 @@ private:
 				break;
 			}
 			if (fieldId == 1) {
-				co_await _in.read_exactly(1); // is_overflows
+				co_await _connection->input().read_exactly(1); // is_overflows
 			} else if (fieldId == 2) {
 				co_await getFixedInt32(); // bucket_number
 			} else {
@@ -667,11 +680,11 @@ private:
 			co_return co_await getString();
 		}
 		if (base == "UInt8" || base == "Bool" || base == "Enum8") {
-			auto b = co_await _in.read_exactly(1);
+			auto b = co_await _connection->input().read_exactly(1);
 			co_return seastar::to_sstring(static_cast<unsigned>(static_cast<uint8_t>(b.get()[0])));
 		}
 		if (base == "Int8") {
-			auto b = co_await _in.read_exactly(1);
+			auto b = co_await _connection->input().read_exactly(1);
 			co_return seastar::to_sstring(static_cast<int>(static_cast<int8_t>(b.get()[0])));
 		}
 		if (base == "UInt16" || base == "Date" || base == "Enum16") {
@@ -691,7 +704,7 @@ private:
 			co_return seastar::to_sstring(static_cast<int32_t>(v));
 		}
 		if (base == "Float32") {
-			auto b = co_await _in.read_exactly(4);
+			auto b = co_await _connection->input().read_exactly(4);
 			float f;
 			std::memcpy(&f, b.get(), 4);
 			co_return seastar::to_sstring(f);
@@ -705,7 +718,7 @@ private:
 			co_return seastar::to_sstring(static_cast<int64_t>(v));
 		}
 		if (base == "Float64") {
-			auto b = co_await _in.read_exactly(8);
+			auto b = co_await _connection->input().read_exactly(8);
 			double d;
 			std::memcpy(&d, b.get(), 8);
 			co_return seastar::to_sstring(d);
@@ -717,7 +730,7 @@ private:
 		uint64_t result = 0;
 		int shift = 0;
 		for (;;) {
-			auto buf = co_await _in.read_exactly(1);
+			auto buf = co_await _connection->input().read_exactly(1);
 			if (buf.size() != 1) {
 				throw std::runtime_error("ClickHouse native: unexpected EOF reading VarUInt");
 			}
@@ -736,7 +749,7 @@ private:
 		if (len == 0) {
 			co_return seastar::sstring();
 		}
-		auto buf = co_await _in.read_exactly(len);
+		auto buf = co_await _connection->input().read_exactly(len);
 		if (buf.size() != len) {
 			throw std::runtime_error("ClickHouse native: unexpected EOF reading String");
 		}
@@ -744,7 +757,7 @@ private:
 	}
 
 	seastar::future<uint64_t> getFixedUInt(size_t width) {
-		auto buf = co_await _in.read_exactly(width);
+		auto buf = co_await _connection->input().read_exactly(width);
 		if (buf.size() != width) {
 			throw std::runtime_error("ClickHouse native: unexpected EOF reading fixed-width integer");
 		}
