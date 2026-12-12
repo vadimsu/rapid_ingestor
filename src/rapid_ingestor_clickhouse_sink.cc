@@ -175,7 +175,8 @@ ClickHouseSink::ClickHouseSink(const Sink& config)
 		, _backpressurePauseBytes(config.backpressure_pause_bytes)
 		, _backpressureResumeBytes(config.backpressure_resume_bytes)
 		, _pendingRows(0)
-		, _pendingBytes(0) {
+		, _pendingBytes(0)
+		, _bufferedBatches(config.max_batch_bytes * 16) {
 	_payloadColumnDataIdx = 0;
 	_payloadColumnData[0] = seastar::sstring();
 	_payloadColumnData[0].reserve(_maxBatchBytes + 65536);
@@ -362,6 +363,10 @@ seastar::future<> ClickHouseSink::stop() {
 
 uint64_t ClickHouseSink::getRowsInserted() const { return _rowsInserted; }
 
+uint64_t ClickHouseSink::getBufferedRows() const {
+	return _pendingRows + _bufferedBatchRows + _inFlightRows;
+}
+
 // Synchronous: encodes the record into this shard's pending batch and
 // returns immediately. `frame`'s string_views must not be retained past
 // this call - they point into transient parser buffers.
@@ -387,13 +392,13 @@ void ClickHouseSink::add(std::string_view tag, const StackLogFrame& frame) {
 }
 
 bool ClickHouseSink::isOverloaded() const {
-	return _pendingBytes >= _backpressurePauseBytes;
+	return _pendingBytes + _bufferedBatches.bytes() >= _backpressurePauseBytes;
 }
 
 seastar::future<> ClickHouseSink::waitForCapacity() {
 	(void)flush();
 	co_await _capacityAvailable.wait([this] {
-		return _pendingBytes < _backpressureResumeBytes;
+		return _pendingBytes + _bufferedBatches.bytes() < _backpressureResumeBytes;
 	});
 }
 
@@ -459,7 +464,7 @@ seastar::future<> ClickHouseSink::flush() {
 	if (_flushInProgress) {
 		co_return;
 	}
-	if (_pendingRows == 0 && _retryBatch.empty()) {
+	if (_pendingRows == 0 && _bufferedBatches.empty()) {
 		co_return;
 	}
 	if (!_conn) {
@@ -467,11 +472,14 @@ seastar::future<> ClickHouseSink::flush() {
 	}
 
 	ClickHouseNative::ColumnBatch batch;
-	bool retrying = !_retryBatch.empty();
+	bool retrying = !_bufferedBatches.empty();
+	size_t batchBytes = 0;
 	if (retrying) {
-		batch = std::move(_retryBatch);
+		batch = _bufferedBatches.takeFront(batchBytes);
+		_bufferedBatchRows -= batch.rows;
 	} else {
 		batch.rows = _pendingRows;
+		batchBytes = _pendingBytes;
 	}
 	auto idx = _payloadColumnDataIdx;
 	if (!retrying) _payloadColumnDataIdx = 1 - _payloadColumnDataIdx;
@@ -507,6 +515,7 @@ seastar::future<> ClickHouseSink::flush() {
 	_flushInProgress = true;
 	_capacityAvailable.broadcast();
 	auto rows = batch.rows;
+	_inFlightRows = rows;
 	bool inserted = false;
 	std::exception_ptr insert_error;
 	try {
@@ -515,6 +524,7 @@ seastar::future<> ClickHouseSink::flush() {
 	} catch (...) {
 		insert_error = std::current_exception();
 	}
+	_inFlightRows = 0;
 	if (insert_error) {
 		try {
 			std::rethrow_exception(insert_error);
@@ -536,13 +546,12 @@ seastar::future<> ClickHouseSink::flush() {
 	}
 	if (inserted) {
 		_rowsInserted += rows;
-		if (retrying) _retryRows = 0;
-		_pendingBytes = 0;//after successful delivery, release backpressure
+		if (!retrying) _pendingBytes = 0;
 	} else {
 		// Keep the exact failed batch. It is retried by the next timer tick;
 		// importantly, rowsInserted is not advanced for failed delivery.
-		_retryRows = rows;
-		_retryBatch = std::move(batch);
+		_bufferedBatches.pushFront(std::move(batch), batchBytes);
+		_bufferedBatchRows += rows;
 	}
 	_flushInProgress = false;
 }

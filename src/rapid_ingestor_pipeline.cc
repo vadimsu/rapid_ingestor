@@ -253,6 +253,10 @@ uint64_t clickhouse_rows(const void* state) {
 	return static_cast<const ClickHouseSink*>(state)->getRowsInserted();
 }
 
+uint64_t clickhouse_buffered_rows(const void* state) {
+	return static_cast<const ClickHouseSink*>(state)->getBufferedRows();
+}
+
 struct ClickHouseOwner {
 	seastar::lw_shared_ptr<ClickHouseSink> sink;
 };
@@ -269,7 +273,7 @@ PipelineComponentRegistry::Instance clickhouse_factory(
 	});
 	return {&sink_pipeline_record, owner->sink.get(), std::move(lifetime),
 		&clickhouse_start, &clickhouse_overloaded, &clickhouse_wait,
-		&clickhouse_rows};
+		&clickhouse_rows, nullptr, nullptr, &clickhouse_buffered_rows};
 }
 
 PipelineComponentRegistry::Instance filter_factory(
@@ -538,6 +542,16 @@ uint64_t PipelineRouter::rowsInserted() const {
 	for (const auto& instance : _instances) {
 		if (instance.rowsInserted) {
 			rows += instance.rowsInserted(instance.state);
+		}
+	}
+	return rows;
+}
+
+uint64_t PipelineRouter::bufferedRows() const {
+	uint64_t rows = 0;
+	for (const auto& instance : _instances) {
+		if (instance.bufferedRows) {
+			rows += instance.bufferedRows(instance.state);
 		}
 	}
 	return rows;

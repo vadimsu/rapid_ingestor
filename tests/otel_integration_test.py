@@ -69,7 +69,8 @@ def main():
                     log.flush()
                     log.seek(0)
                     totals = re.findall(r"Messages parsed (\d+) bytes processed \d+ "
-                                        r"rows inserted \d+ pending bytes \d+ fatal errors (\d+)",
+                                        r"rows inserted \d+ buffered rows \d+ "
+                                        r"pending bytes \d+ fatal errors (\d+)",
                                         log.read())
                     if totals and int(totals[-1][0]) == 450:
                         assert int(totals[-1][1]) == 0, totals[-1]

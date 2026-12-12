@@ -43,6 +43,7 @@
 #include "native_protocol.hh"
 #include "rapid_ingestor_config.hh"
 #include "rapid_ingestor_message_parser.hh"
+#include "rapid_ingestor_sink_buffer.hh"
 
 namespace RapidIngestor {
 
@@ -95,6 +96,7 @@ public:
 	seastar::future<> stop();
 
 	uint64_t getRowsInserted() const;
+	uint64_t getBufferedRows() const;
 
 	// Synchronous: encodes the record into this shard's pending batch and
 	// returns immediately. `frame`'s string_views must not be retained past
@@ -146,12 +148,13 @@ private:
 	seastar::timer<> _flushTimer;
 	uint64_t _rowsInserted = 0;
 	bool _flushInProgress = false;
+	uint64_t _inFlightRows = 0;
 	seastar::condition_variable _capacityAvailable;
-	ClickHouseNative::ColumnBatch _retryBatch;
-	size_t _retryRows = 0;
 	std::chrono::milliseconds _reconnectBackoff{1000};
 	std::chrono::steady_clock::time_point _nextReconnectAttempt{};
 	bool _reconnectInProgress = false;
+	SinkBuffer<ClickHouseNative::ColumnBatch> _bufferedBatches;
+	uint64_t _bufferedBatchRows = 0;
 };
 
 } // namespace RapidIngestor

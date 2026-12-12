@@ -147,6 +147,7 @@ RapidIngestorStats Listener::getStats() {
 		current_stats += protocol.second->getStats();
 	}
 	current_stats.rowsInserted = _router ? _router->rowsInserted() : 0;
+	current_stats.bufferedRows = _router ? _router->bufferedRows() : 0;
 	return _stats + current_stats;
 }
 

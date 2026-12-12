@@ -127,7 +127,7 @@ def run_parallel(commands: list[list[str]], *, timeout: int) -> list[str]:
 
 
 def run_parallel_for_duration(
-    commands: list[list[str]], *, duration: int
+    commands: list[list[str]], *, duration: int, after_generators_stopped=None,
 ) -> list[str]:
     if VERBOSE:
         print("starting duration-based parallel traffic generators:", flush=True)
@@ -156,6 +156,8 @@ def run_parallel_for_duration(
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()
+        if after_generators_stopped is not None:
+            after_generators_stopped()
     return collect_process_output(processes)
 
 
@@ -234,16 +236,71 @@ def wait_for_clickhouse(database: str) -> None:
 def pending_bytes_from_log(log) -> int:
     log.flush()
     log.seek(0)
-    listener_lines = [
-        line for line in log.read().splitlines()
-        if line.startswith("Listener ")
-    ]
+    listener_lines = latest_listener_lines(log.read().splitlines())
     values = [
         int(match.group(1))
-        for line in listener_lines[-4:]
+        for line in listener_lines
         if (match := re.search(r"pending bytes (\d+)", line))
     ]
     return sum(values)
+
+
+def latest_listener_lines(lines: list[str]) -> list[str]:
+    latest = {}
+    for line in lines:
+        if not line.startswith("Listener "):
+            continue
+        endpoint = line.split(" Messages parsed ", 1)[0]
+        latest[endpoint] = line
+    return list(latest.values())
+
+
+def buffered_rows_from_log(log) -> int:
+    log.flush()
+    log.seek(0)
+    listener_lines = latest_listener_lines(log.read().splitlines())
+    values = [
+        int(match.group(1))
+        for line in listener_lines
+        if (match := re.search(r"buffered rows (\d+)", line))
+    ]
+    return sum(values)
+
+
+def collector_progress_from_log(log) -> tuple[int, int]:
+    log.flush()
+    log.seek(0)
+    listener_lines = latest_listener_lines(log.read().splitlines())
+    parsed = 0
+    buffered = 0
+    for line in listener_lines:
+        parsed_match = re.search(r"Messages parsed (\d+)", line)
+        buffered_match = re.search(r"buffered rows (\d+)", line)
+        if parsed_match:
+            parsed += int(parsed_match.group(1))
+        if buffered_match:
+            buffered += int(buffered_match.group(1))
+    return parsed, buffered
+
+
+def wait_for_buffer_settle(log, timeout: int = 300) -> int:
+    deadline = time.monotonic() + timeout
+    last_progress = collector_progress_from_log(log)
+    last_change = time.monotonic()
+    while time.monotonic() < deadline:
+        time.sleep(1)
+        progress = collector_progress_from_log(log)
+        if progress != last_progress:
+            print(
+                f"buffer settling: {progress[1]} rows buffered "
+                f"({progress[0]} messages parsed)",
+                flush=True,
+            )
+            last_progress = progress
+            last_change = time.monotonic()
+        elif time.monotonic() - last_change >= 60:
+            return progress[1]
+    return last_progress[1]
 
 
 def generated_rows(outputs: list[str]) -> int:
@@ -590,6 +647,11 @@ def main() -> None:
         help="stop and restart ClickHouse while traffic is running",
     )
     parser.add_argument(
+        "--clickhouse-buffer-test",
+        action="store_true",
+        help="stop ClickHouse and generators after 30 seconds and verify buffered rows drain",
+    )
+    parser.add_argument(
         "--clickhouse-outage-seconds",
         type=int,
         default=5,
@@ -631,8 +693,12 @@ def main() -> None:
     for executable in ("clickhouse-client", "openssl"):
         if not shutil.which(executable):
             raise SystemExit(f"missing executable: {executable}")
-    if args.clickhouse_reconnect and not shutil.which("systemctl"):
-        raise SystemExit("--clickhouse-reconnect requires systemctl")
+    if (args.clickhouse_reconnect or args.clickhouse_buffer_test) and not shutil.which("systemctl"):
+        raise SystemExit(
+            "--clickhouse-reconnect and --clickhouse-buffer-test require systemctl"
+        )
+    if args.clickhouse_reconnect and args.clickhouse_buffer_test:
+        parser.error("--clickhouse-reconnect and --clickhouse-buffer-test are mutually exclusive")
 
     with tempfile.TemporaryDirectory(prefix="rapid-ingestor-system-") as raw:
         directory = Path(raw)
@@ -718,14 +784,20 @@ def main() -> None:
                     "--port", str(ports["forward_plain"]), "--status-values", "error,ok",
                     "--entries-per-batch", "50", "--connections", "2",
                 ]
-                if args.duration is not None:
-                    load_command.extend(["--duration", str(args.duration)])
-                    load_timeout = args.duration + 30
+                duration_mode = (
+                    args.duration is not None or args.clickhouse_buffer_test
+                )
+                generator_duration = (
+                    args.duration if args.duration is not None else 30
+                )
+                if duration_mode:
+                    load_command.extend(["--duration", str(generator_duration)])
+                    load_timeout = generator_duration + 30
                 else:
                     batches = max(1, (args.records + 99) // 100)
                     load_command.extend(["--batches", str(batches)])
                     load_timeout = args.load_timeout
-                if args.duration is not None:
+                if duration_mode:
                     otel_batches = 0
                 else:
                     otel_batches = max(1, args.records)
@@ -736,8 +808,8 @@ def main() -> None:
                         "--port", str(ports["forward_tls"]),
                         "--status-values", "error,ok",
                         "--entries-per-batch", "50", "--connections", "2",
-                        *(["--duration", str(args.duration)]
-                          if args.duration is not None else
+                        *(["--duration", str(generator_duration)]
+                          if duration_mode else
                           ["--batches", str(batches)]),
                         "--tls-ca", str(ca), "--tls-cert", str(client_crt),
                         "--tls-key", str(client_key), *SEASTAR_OPTIONS,
@@ -755,17 +827,25 @@ def main() -> None:
                         "--tls-key", str(client_key), *SEASTAR_OPTIONS,
                     ],
                 ]
-                def run_load_phase(label: str) -> tuple[dict[str, int], int]:
+                def run_load_phase(
+                    label: str, *, drain: bool = True, duration: int | None = None,
+                    after_generators_stopped=None,
+                ) -> tuple[dict[str, int], int]:
                     print(f"starting load phase: {label}", flush=True)
-                    if args.duration is not None:
+                    phase_duration = args.duration if duration is None else duration
+                    if phase_duration is not None:
                         outputs = run_parallel_for_duration(
-                            parallel_commands, duration=args.duration
+                            parallel_commands,
+                            duration=phase_duration,
+                            after_generators_stopped=after_generators_stopped,
                         )
                     else:
                         outputs = run_parallel(
                             parallel_commands, timeout=load_timeout
                         )
                     generated = generated_rows(outputs)
+                    if not drain:
+                        return {}, generated
                     drain_timeout = None if args.wait_for_drain else args.drain_seconds
                     if VERBOSE:
                         print(
@@ -789,7 +869,77 @@ def main() -> None:
                         )
                     return phase_counts, generated
 
-                initial_counts, initial_load_generated = run_load_phase("initial")
+                buffer_before_counts = {}
+
+                def stop_clickhouse_for_buffer_test():
+                    buffer_before_counts.update(table_counts(database, tables))
+                    run(["systemctl", "stop", args.clickhouse_service], timeout=30)
+                    print(
+                        "ClickHouse stopped after generators stopped at 30 seconds",
+                        flush=True,
+                    )
+
+                if args.clickhouse_buffer_test:
+                    initial_counts, initial_load_generated = run_load_phase(
+                        "buffer outage",
+                        drain=False,
+                        duration=30,
+                        after_generators_stopped=stop_clickhouse_for_buffer_test,
+                    )
+                    print(
+                        "generators stopped; waiting for collector input to settle",
+                        flush=True,
+                    )
+                    buffered_before_restart = wait_for_buffer_settle(log)
+                    before_total = sum(buffer_before_counts.values())
+                    print(
+                        f"buffer before restart: {buffered_before_restart} rows; "
+                        f"ClickHouse rows: {before_total}",
+                        flush=True,
+                    )
+                    run(["systemctl", "start", args.clickhouse_service], timeout=60)
+                    wait_for_clickhouse(database)
+                    buffer_drain_timeout = max(args.drain_seconds, 300)
+                    print(
+                        f"waiting up to {buffer_drain_timeout} seconds for "
+                        "buffer recovery",
+                        flush=True,
+                    )
+                    deadline = time.monotonic() + buffer_drain_timeout
+                    counts = {}
+                    buffered_after_restart = buffered_before_restart
+                    while time.monotonic() < deadline:
+                        counts = table_counts(database, tables)
+                        buffered_after_restart = buffered_rows_from_log(log)
+                        print(
+                            f"buffer drain: inserted {sum(counts.values())} rows "
+                            f"buffered {buffered_after_restart} rows",
+                            flush=True,
+                        )
+                        if buffered_after_restart == 0:
+                            break
+                        time.sleep(1)
+                    if buffered_after_restart != 0:
+                        raise RuntimeError(
+                            "buffer test timed out before the buffer emptied: "
+                            f"{buffered_after_restart} rows remain"
+                        )
+                    after_inserted = sum(counts.values()) - before_total
+                    print(
+                        f"after restart inserted rows: {after_inserted}; "
+                        f"expected buffered rows: {buffered_before_restart}; "
+                        "buffered rows: 0",
+                        flush=True,
+                    )
+                    if after_inserted != buffered_before_restart:
+                        raise RuntimeError(
+                            "buffer test row delta mismatch: "
+                            f"after restart inserted={after_inserted}, "
+                            f"buffered={buffered_before_restart}"
+                        )
+                    initial_counts = counts
+                else:
+                    initial_counts, initial_load_generated = run_load_phase("initial")
                 initial_generated = smoke_generated + initial_load_generated
                 initial_inserted = sum(initial_counts.values())
                 if args.clickhouse_reconnect:

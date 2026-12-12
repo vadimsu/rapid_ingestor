@@ -63,6 +63,12 @@ delivery is asynchronous:
 python3 tests/system_test.py --duration 120 --clickhouse-reconnect
 ```
 
+Use `--clickhouse-buffer-test` to run a dedicated outage case: generators run
+for 30 seconds, ClickHouse and the generators are stopped, the test records
+the buffered row count, then restarts ClickHouse and verifies that the row
+increase after the restart matches the buffered count (without counting rows
+already present before the outage) and that the buffer is emptied.
+
 Each phase reports the inserted row total and the collector's currently
 pending parser bytes. Pending bytes are diagnostic because a generator may be
 stopped with a partially received message; they are not treated as an

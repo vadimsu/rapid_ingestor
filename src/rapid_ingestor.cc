@@ -94,9 +94,9 @@ int main(int argc, char **argv){
 						get_all_stats(listener).then([source](RapidIngestor::RapidIngestorStats stats){
 							gMessagesProcessed += stats;
 							fmt::print("Listener {}:{} ({}) Messages parsed {} bytes processed {} "
-								"rows inserted {} pending bytes {} fatal errors {}\n",
+								"rows inserted {} buffered rows {} pending bytes {} fatal errors {}\n",
 								source.ipaddr, source.port, source.protocol, stats.messagesParsed,
-								stats.bytesProcessed, stats.rowsInserted,
+								stats.bytesProcessed, stats.rowsInserted, stats.bufferedRows,
 								stats.unparsedBufferSize, stats.fatalErrors);
 						});
 					});
