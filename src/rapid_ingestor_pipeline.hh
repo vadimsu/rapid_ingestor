@@ -137,12 +137,14 @@ public:
 		using OverloadedFn = bool (*)(const void*);
 		using WaitFn = seastar::future<> (*)(void*);
 		using RowsFn = uint64_t (*)(const void*);
+		using BufferedRowsFn = uint64_t (*)(const void*);
 		StartFn start = nullptr;
 		OverloadedFn overloaded = nullptr;
 		WaitFn waitForCapacity = nullptr;
 		RowsFn rowsInserted = nullptr;
 		PluginProcessFn pluginProcess = nullptr;
 		PluginBindFn bindOutputs = nullptr;
+		BufferedRowsFn bufferedRows = nullptr;
 	};
 	using FactoryFn = Instance (*)(const PipelineComponent&, const Sink*);
 	using PluginFactoryFn = Instance (*)(const nlohmann::json&);
@@ -335,6 +337,7 @@ public:
 	bool isOverloaded() const;
 	seastar::future<> waitForCapacity();
 	uint64_t rowsInserted() const;
+	uint64_t bufferedRows() const;
 
 private:
 	std::vector<PipelineComponentRegistry::Instance> _instances;
