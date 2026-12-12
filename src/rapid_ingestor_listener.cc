@@ -8,6 +8,25 @@
 
 namespace RapidIngestor {
 
+namespace {
+
+uint64_t spillSourceIdentity(std::string_view source_id,
+	std::string_view protocol, uint16_t port) {
+	uint64_t hash = 1469598103934665603ull;
+	auto add = [&hash](std::string_view value) {
+		for (unsigned char c : value) {
+			hash ^= c;
+			hash *= 1099511628211ull;
+		}
+	};
+	add(source_id);
+	add(protocol);
+	add(std::to_string(port));
+	return hash;
+}
+
+}
+
 seastar::future<> Listener::listen(seastar::sstring ip, uint16_t port,
 	std::vector<Sink> sinks, PipelineGraph graph,
 	seastar::sstring source_id, seastar::sstring protocol_type,
@@ -16,6 +35,13 @@ seastar::future<> Listener::listen(seastar::sstring ip, uint16_t port,
 	size_t rate_limit_bytes_per_second, size_t rate_limit_burst_bytes,
 	const InternalMetricsSource* metrics_source) {
 	try {
+		const auto source_identity = spillSourceIdentity(source_id, protocol_type, port);
+		for (auto& sink : sinks) {
+			if (!sink.spill_path.empty()) {
+				sink.spill_path = fmt::format(
+					"{}.source{:016x}", sink.spill_path, source_identity);
+			}
+		}
 		_router = seastar::make_lw_shared<PipelineRouter>(
 			std::move(sinks), std::move(graph), std::move(source_id),
 			metrics_source);

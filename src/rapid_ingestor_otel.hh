@@ -20,6 +20,7 @@ struct StreamCtx;
 
 class OtelProtocol : public IProtocol {
 	public:
+		static constexpr size_t maxGrpcMessageBytes = 16 * 1024 * 1024;
 		OtelProtocol(seastar::socket_address addr);
 		~OtelProtocol();
 		seastar::future<RapidIngestorStats> onAccepted(seastar::lw_shared_ptr<Connection> connection, Listener* listener);

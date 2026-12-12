@@ -1,8 +1,38 @@
 
 #include "rapid_ingestor_clickhouse_sink.hh"
+#include <seastar/core/smp.hh>
+#include <seastar/core/thread.hh>
 
 namespace RapidIngestor {
 
+namespace {
+
+uint64_t spillIdentity(const Sink& config) {
+	uint64_t hash = 1469598103934665603ull;
+	auto add = [&hash](std::string_view value) {
+		for (unsigned char c : value) {
+			hash ^= c;
+			hash *= 1099511628211ull;
+		}
+	};
+	add(config.id);
+	add(config.database_table);
+	add(config.mode);
+	add(config.host);
+	add(std::to_string(config.port));
+	return hash;
+}
+
+std::filesystem::path shardSpillPath(const Sink& config) {
+	if (config.spill_path.empty()) {
+		return {};
+	}
+	return std::filesystem::path(fmt::format(
+		"{}.shard{}.sink{:016x}", config.spill_path,
+		seastar::this_shard_id(), spillIdentity(config)));
+}
+
+}
 
 inline SinkMode parseSinkMode(const seastar::sstring& mode) {
 	if (mode == "tag_map") return SinkMode::TagMap;
@@ -49,6 +79,38 @@ inline seastar::sstring chWireTypeName(CHColumnType type) {
 }
 
 namespace detail {
+
+inline void putU64(std::string& out, uint64_t value) {
+	for (unsigned i = 0; i != 8; ++i) {
+		out.push_back(static_cast<char>(value));
+		value >>= 8;
+	}
+}
+inline uint64_t getU64(std::string_view in, size_t& pos) {
+	if (pos + 8 > in.size()) throw std::runtime_error("invalid spilled ClickHouse batch");
+	uint64_t value = 0;
+	for (unsigned i = 0; i != 8; ++i) value |= uint64_t(uint8_t(in[pos++])) << (8 * i);
+	return value;
+}
+inline void putBytes(std::string& out, std::string_view value) {
+	ClickHouseNative::putVarUInt(out, value.size());
+	out.append(value.data(), value.size());
+}
+inline std::string_view getBytes(std::string_view in, size_t& pos) {
+	uint64_t length = 0;
+	unsigned shift = 0;
+	for (;;) {
+		if (pos == in.size() || shift > 63) throw std::runtime_error("invalid spilled ClickHouse batch");
+		auto c = uint8_t(in[pos++]);
+		length |= uint64_t(c & 0x7f) << shift;
+		if (!(c & 0x80)) break;
+		shift += 7;
+	}
+	if (length > in.size() - pos) throw std::runtime_error("invalid spilled ClickHouse batch");
+	auto result = in.substr(pos, length);
+	pos += length;
+	return result;
+}
 
 inline void jsonEscapeInto(std::string& out, std::string_view s) {
 	ClickHouseNative::appendJsonEscapedString(out, seastar::sstring(s.data(), s.size()));
@@ -118,6 +180,42 @@ inline void encodeValueAsFlatText(std::string& out, const MsgPackElement& elem) 
 
 } // namespace detail
 
+static std::string serializeBatch(const ClickHouseNative::ColumnBatch& batch) {
+	std::string out;
+	detail::putU64(out, batch.rows);
+	detail::putU64(out, batch.columns.size());
+	for (const auto& column : batch.columns) {
+		detail::putBytes(out, std::string_view(column.name.data(), column.name.size()));
+		detail::putBytes(out, std::string_view(column.type.data(), column.type.size()));
+		std::string encoded;
+		encoded.reserve(column.encoded_size);
+		column.encode(encoded);
+		detail::putBytes(out, encoded);
+	}
+	return out;
+}
+
+static ClickHouseNative::ColumnBatch deserializeBatch(std::string_view input) {
+	size_t pos = 0;
+	auto rows = detail::getU64(input, pos);
+	auto count = detail::getU64(input, pos);
+	if (count > 100000) throw std::runtime_error("invalid spilled ClickHouse batch column count");
+	ClickHouseNative::ColumnBatch batch;
+	batch.rows = rows;
+	batch.columns.reserve(count);
+	for (uint64_t i = 0; i < count; ++i) {
+		auto name = detail::getBytes(input, pos);
+		auto type = detail::getBytes(input, pos);
+		auto data = detail::getBytes(input, pos);
+		batch.columns.push_back(ClickHouseNative::makePrebakedRawColumn(
+			seastar::sstring(name.data(), name.size()),
+			seastar::sstring(type.data(), type.size()),
+			std::string(data)));
+	}
+	if (pos != input.size()) throw std::runtime_error("trailing bytes in spilled ClickHouse batch");
+	return batch;
+}
+
 // Encodes a full record as a JSON object, e.g. {"k1":"v1","k2":42}, appending
 // to an existing buffer (reused across calls to avoid per-record allocation).
 // Used by tag_map/dynamic/json modes - they all insert the same JSON text,
@@ -176,7 +274,8 @@ ClickHouseSink::ClickHouseSink(const Sink& config)
 		, _backpressureResumeBytes(config.backpressure_resume_bytes)
 		, _pendingRows(0)
 		, _pendingBytes(0)
-		, _bufferedBatches(config.max_batch_bytes * 16) {
+		, _bufferedBatches(shardSpillPath(config),
+			config.spill_max_bytes ? config.spill_max_bytes : config.max_batch_bytes * 16) {
 	_payloadColumnDataIdx = 0;
 	_payloadColumnData[0] = seastar::sstring();
 	_payloadColumnData[0].reserve(_maxBatchBytes + 65536);
@@ -202,13 +301,36 @@ ClickHouseSink::ClickHouseSink(const Sink& config)
 }
 
 // Connects, creates the landing table if needed, and adds the per-mode
-// materialized projection. Must complete before add() is used.
+// materialized projection. If ClickHouse is temporarily unavailable, start
+// still arms the reconnect timer so add() can durably spill pending batches.
 seastar::future<> ClickHouseSink::start() {
-	_conn = co_await ClickHouseNative::ClickHouseNativeConnection::connect(
-		_host, _port, _dbname, _username, _password, _tls, _tlsCa, _tlsCert,
-		_tlsKey, _tlsServerName);
+	co_await seastar::async([this] {
+		_bufferedBatches.recover();
+	});
+	_bufferedBatchRows = 0;
+	_bufferedBatches.forEach([this](const std::string& record) {
+		try {
+			_bufferedBatchRows += deserializeBatch(record).rows;
+		} catch (...) {
+			fmt::print(stderr, "ClickHouse sink: ignoring invalid spilled batch during recovery\n");
+		}
+	});
+	try {
+		_conn = co_await ClickHouseNative::ClickHouseNativeConnection::connect(
+			_host, _port, _dbname, _username, _password, _tls, _tlsCa, _tlsCert,
+			_tlsKey, _tlsServerName);
+	} catch (const std::exception& e) {
+		fmt::print(stderr, "ClickHouse sink: initial connection failed: {}; "
+			"buffering until reconnect\n", e.what());
+		scheduleReconnect();
+	} catch (...) {
+		fmt::print(stderr, "ClickHouse sink: initial connection failed; "
+			"buffering until reconnect\n");
+		scheduleReconnect();
+	}
 	std::exception_ptr startup_error;
 	try {
+	if (_conn) {
 	fmt::print("Clickhouse connection established\n");
 
 	if (!_columns.empty()) {
@@ -259,6 +381,7 @@ seastar::future<> ClickHouseSink::start() {
 					_table, _targetColumn));
 				break;
 		}
+	}
 	}
 	fmt::print("starting timer to flush\n");
 	_flushTimer.set_callback([this] {
@@ -468,6 +591,44 @@ seastar::future<> ClickHouseSink::flush() {
 		co_return;
 	}
 	if (!_conn) {
+		// A size-triggered flush can run while the destination is down. Keep
+		// the batch durable instead of leaving it in the active RAM buffer
+		// until the next reconnect attempt.
+		if (_pendingRows != 0) {
+			ClickHouseNative::ColumnBatch pending;
+			pending.rows = _pendingRows;
+			auto idx = _payloadColumnDataIdx;
+			_payloadColumnDataIdx = 1 - _payloadColumnDataIdx;
+			if (_columns.empty()) {
+				_payloadColumnData[_payloadColumnDataIdx].clear();
+				pending.columns.push_back(ClickHouseNative::makePrebakedStringColumn(
+					seastar::sstring(_targetColumn), std::move(_payloadColumnData[idx])));
+			} else {
+				for (auto& col : _columns) {
+					switch (col.type) {
+						case CHColumnType::String:
+							pending.columns.push_back(ClickHouseNative::makePrebakedStringColumn(
+								seastar::sstring(col.target), std::move(col.buffers[idx])));
+							break;
+						case CHColumnType::Int64:
+							pending.columns.push_back(ClickHouseNative::makePrebakedIntColumn(
+								seastar::sstring(col.target), seastar::sstring("Int64"),
+								std::move(col.buffers[idx])));
+							break;
+						case CHColumnType::Bool:
+							pending.columns.push_back(ClickHouseNative::makePrebakedBoolColumn(
+								seastar::sstring(col.target), std::move(col.buffers[idx])));
+							break;
+					}
+					col.buffers[idx].clear();
+				}
+			}
+			_bufferedBatches.push(serializeBatch(pending));
+			_bufferedBatchRows += pending.rows;
+			_pendingRows = 0;
+			_pendingBytes = 0;
+			_capacityAvailable.broadcast();
+		}
 		co_return;
 	}
 
@@ -475,7 +636,19 @@ seastar::future<> ClickHouseSink::flush() {
 	bool retrying = !_bufferedBatches.empty();
 	size_t batchBytes = 0;
 	if (retrying) {
-		batch = _bufferedBatches.takeFront(batchBytes);
+		const auto& record = _bufferedBatches.front();
+		batchBytes = record.size();
+		try {
+			batch = deserializeBatch(record);
+		} catch (const std::exception& e) {
+			fmt::print(stderr, "ClickHouse sink: dropping invalid spilled batch: {}\n", e.what());
+			_bufferedBatches.pop();
+			_bufferedBatchRows = 0;
+			_bufferedBatches.forEach([this](const std::string& value) {
+				try { _bufferedBatchRows += deserializeBatch(value).rows; } catch (...) {}
+			});
+			co_return;
+		}
 		_bufferedBatchRows -= batch.rows;
 	} else {
 		batch.rows = _pendingRows;
@@ -547,11 +720,16 @@ seastar::future<> ClickHouseSink::flush() {
 	if (inserted) {
 		_rowsInserted += rows;
 		if (!retrying) _pendingBytes = 0;
+		else _bufferedBatches.pop();
 	} else {
 		// Keep the exact failed batch. It is retried by the next timer tick;
 		// importantly, rowsInserted is not advanced for failed delivery.
-		_bufferedBatches.pushFront(std::move(batch), batchBytes);
-		_bufferedBatchRows += rows;
+		if (!retrying) {
+			_bufferedBatches.push(serializeBatch(batch));
+			_bufferedBatchRows += rows;
+		} else {
+			_bufferedBatchRows += rows;
+		}
 	}
 	_flushInProgress = false;
 }

@@ -43,7 +43,7 @@
 #include "native_protocol.hh"
 #include "rapid_ingestor_config.hh"
 #include "rapid_ingestor_message_parser.hh"
-#include "rapid_ingestor_sink_buffer.hh"
+#include "rapid_ingestor_spill_queue.hh"
 
 namespace RapidIngestor {
 
@@ -153,7 +153,7 @@ private:
 	std::chrono::milliseconds _reconnectBackoff{1000};
 	std::chrono::steady_clock::time_point _nextReconnectAttempt{};
 	bool _reconnectInProgress = false;
-	SinkBuffer<ClickHouseNative::ColumnBatch> _bufferedBatches;
+	PersistentSpillQueue _bufferedBatches;
 	uint64_t _bufferedBatchRows = 0;
 };
 

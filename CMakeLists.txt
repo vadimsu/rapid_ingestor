@@ -150,3 +150,7 @@ target_link_libraries(message_parser_regression_test PRIVATE
         Seastar::seastar)
 add_test(NAME message_parser_regression_test
         COMMAND message_parser_regression_test)
+
+add_executable(spill_queue_test tests/spill_queue_test.cc)
+target_include_directories(spill_queue_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME spill_queue_test COMMAND spill_queue_test)
