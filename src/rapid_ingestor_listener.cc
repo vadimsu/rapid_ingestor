@@ -167,6 +167,22 @@ seastar::future<> Listener::onProtocolDone(
 	});
 }
 
+seastar::future<> Listener::stop() {
+	for (auto& [address, protocol] : _protocols) {
+		try {
+			co_await protocol->stop();
+		} catch (...) {
+			fmt::print(stderr, "protocol shutdown failed for {}\n", address);
+		}
+	}
+	_protocols.clear();
+	if (_router) {
+		co_await _router->stop();
+		_router = {};
+	}
+	co_return;
+}
+
 RapidIngestorStats Listener::getStats() {
 	RapidIngestorStats current_stats;
 	for (auto& protocol : _protocols) {

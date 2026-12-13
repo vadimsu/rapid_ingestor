@@ -241,6 +241,10 @@ seastar::future<> clickhouse_start(void* state) {
 	return static_cast<ClickHouseSink*>(state)->start();
 }
 
+seastar::future<> clickhouse_stop(void* state) {
+	return static_cast<ClickHouseSink*>(state)->stop();
+}
+
 bool clickhouse_overloaded(const void* state) {
 	return static_cast<const ClickHouseSink*>(state)->isOverloaded();
 }
@@ -273,7 +277,8 @@ PipelineComponentRegistry::Instance clickhouse_factory(
 	});
 	return {&sink_pipeline_record, owner->sink.get(), std::move(lifetime),
 		&clickhouse_start, &clickhouse_overloaded, &clickhouse_wait,
-		&clickhouse_rows, nullptr, nullptr, &clickhouse_buffered_rows};
+		&clickhouse_rows, nullptr, nullptr, &clickhouse_buffered_rows,
+		&clickhouse_stop};
 }
 
 PipelineComponentRegistry::Instance filter_factory(
@@ -511,6 +516,15 @@ seastar::future<> PipelineRouter::start() {
 	for (auto& instance : _instances) {
 		if (instance.start) {
 			co_await instance.start(instance.state);
+		}
+	}
+	co_return;
+}
+
+seastar::future<> PipelineRouter::stop() {
+	for (auto it = _instances.rbegin(); it != _instances.rend(); ++it) {
+		if (it->stop) {
+			co_await it->stop(it->state);
 		}
 	}
 	co_return;

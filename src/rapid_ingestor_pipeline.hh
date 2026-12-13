@@ -138,6 +138,7 @@ public:
 		using WaitFn = seastar::future<> (*)(void*);
 		using RowsFn = uint64_t (*)(const void*);
 		using BufferedRowsFn = uint64_t (*)(const void*);
+		using StopFn = seastar::future<> (*)(void*);
 		StartFn start = nullptr;
 		OverloadedFn overloaded = nullptr;
 		WaitFn waitForCapacity = nullptr;
@@ -145,6 +146,7 @@ public:
 		PluginProcessFn pluginProcess = nullptr;
 		PluginBindFn bindOutputs = nullptr;
 		BufferedRowsFn bufferedRows = nullptr;
+		StopFn stop = nullptr;
 	};
 	using FactoryFn = Instance (*)(const PipelineComponent&, const Sink*);
 	using PluginFactoryFn = Instance (*)(const nlohmann::json&);
@@ -333,6 +335,7 @@ public:
 		const PipelinePortRegistry& ports);
 
 	seastar::future<> start();
+	seastar::future<> stop();
 	void add(std::string_view tag, const StackLogFrame& frame);
 	bool isOverloaded() const;
 	seastar::future<> waitForCapacity();

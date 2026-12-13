@@ -986,6 +986,14 @@ def main() -> None:
                             break
                         time.sleep(1)
                     if buffered_after_restart != 0:
+                        log.flush()
+                        log.seek(0)
+                        collector_log_tail = log.readlines()[-80:]
+                        print(
+                            "collector log tail at buffer-drain timeout:",
+                            flush=True,
+                        )
+                        print("".join(collector_log_tail), end="", flush=True)
                         raise RuntimeError(
                             "buffer test timed out before the buffer emptied: "
                             f"{buffered_after_restart} rows remain"

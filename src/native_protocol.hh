@@ -88,46 +88,50 @@ struct ClickHouseServerException : public std::runtime_error {
 // seastar::input_stream<char>.
 // ---------------------------------------------------------------------------
 
-inline void putVarUInt(std::string& out, uint64_t value) {
+inline void appendChar(seastar::sstring& out, char value) {
+	out.append(&value, 1);
+}
+
+inline void putVarUInt(seastar::sstring& out, uint64_t value) {
 	do {
 		uint8_t b = value & 0x7f;
 		value >>= 7;
 		if (value) {
 			b |= 0x80;
 		}
-		out.push_back(static_cast<char>(b));
+		appendChar(out, static_cast<char>(b));
 	} while (value);
 }
 
-inline void putString(std::string& out, const seastar::sstring& s) {
+inline void putString(seastar::sstring& out, const seastar::sstring& s) {
 	putVarUInt(out, s.size());
 	out.append(s.data(), s.size());
 }
 
 // Overload for callers holding a plain string_view (e.g. a zero-copy
 // MsgPackElement::val) - avoids an intermediate seastar::sstring allocation.
-inline void putString(std::string& out, std::string_view s) {
+inline void putString(seastar::sstring& out, std::string_view s) {
 	putVarUInt(out, s.size());
 	out.append(s.data(), s.size());
 }
 
-inline void putUInt64(std::string& out, uint64_t v) {
+inline void putUInt64(seastar::sstring& out, uint64_t v) {
 	for (int i = 0; i < 8; ++i) {
-		out.push_back(static_cast<char>(v & 0xff));
+		appendChar(out, static_cast<char>(v & 0xff));
 		v >>= 8;
 	}
 }
 
 // ClickHouse's Int64 native wire representation is the same 8-byte
 // little-endian layout as UInt64 - only the SQL type name differs.
-inline void putInt64(std::string& out, int64_t v) {
+inline void putInt64(seastar::sstring& out, int64_t v) {
 	putUInt64(out, static_cast<uint64_t>(v));
 }
 
-inline void putInt32(std::string& out, int32_t v) {
+inline void putInt32(seastar::sstring& out, int32_t v) {
 	uint32_t u = static_cast<uint32_t>(v);
 	for (int i = 0; i < 4; ++i) {
-		out.push_back(static_cast<char>(u & 0xff));
+		appendChar(out, static_cast<char>(u & 0xff));
 		u >>= 8;
 	}
 }
@@ -146,7 +150,7 @@ inline size_t varUIntSize(uint64_t value) {
 // Appends `s` to `out` with JSON string escaping (quotes/backslashes/control
 // characters). Lets generated Flush() code build payload JSON directly into
 // a reused buffer instead of going through nlohmann::json's DOM/serializer.
-inline void appendJsonEscapedString(std::string& out, const seastar::sstring& s) {
+inline void appendJsonEscapedString(seastar::sstring& out, const seastar::sstring& s) {
 	for (size_t i = 0; i < s.size(); ++i) {
 		unsigned char c = static_cast<unsigned char>(s[i]);
 		switch (c) {
@@ -161,7 +165,7 @@ inline void appendJsonEscapedString(std::string& out, const seastar::sstring& s)
 					std::snprintf(buf, sizeof(buf), "\\u%04x", c);
 					out += buf;
 				} else {
-					out.push_back(static_cast<char>(c));
+					appendChar(out, static_cast<char>(c));
 				}
 		}
 	}
@@ -177,7 +181,7 @@ struct Column {
 	seastar::sstring name;
 	seastar::sstring type;
 	size_t encoded_size = 0; // bytes encode() will append - precomputed so the caller can reserve() once
-	std::function<void(std::string&)> encode;
+	std::function<void(seastar::sstring&)> encode;
 	Column(): encoded_size(0){}
 	Column(const Column&) = delete;
 	Column& operator=(const Column&) = delete;
@@ -226,28 +230,42 @@ struct ColumnBatch {
 // no further per-row encoding work. Used by ClickHouseSink's double-buffered
 // per-column encoding, where each column's bytes are built up incrementally
 // as rows are added rather than from a std::vector<T> of values.
-inline Column makePrebakedRawColumn(seastar::sstring&& name, seastar::sstring&& type, std::string&& serialized_data) {
-   	Column col;
-   	col.name = std::move(name);
-   	col.type = std::move(type);
-   	col.encoded_size = serialized_data.size();
-   	col.encode = [data = std::move(serialized_data)](std::string& out) {
-		out.append(data); // 1 bulk copy, 0 string loops
-   	};
-   	return col;
+inline Column makePrebakedRawColumn(seastar::sstring&& name, seastar::sstring&& type, seastar::sstring&& serialized_data) {
+	Column col;
+	col.name = std::move(name);
+	col.type = std::move(type);
+	col.encoded_size = serialized_data.size();
+	col.encode = [data = std::move(serialized_data)](seastar::sstring& out) {
+		out.append(data.data(), data.size()); // 1 bulk copy, 0 string loops
+	};
+	return col;
 }
 
-inline Column makePrebakedStringColumn(seastar::sstring&& name, std::string&& serialized_data) {
+inline Column makePrebakedRawColumnShared(
+		seastar::sstring&& name, seastar::sstring&& type,
+		seastar::lw_shared_ptr<const seastar::sstring> storage,
+		size_t offset, size_t length) {
+	Column col;
+	col.name = std::move(name);
+	col.type = std::move(type);
+	col.encoded_size = length;
+	col.encode = [storage = std::move(storage), offset, length](seastar::sstring& out) {
+		out.append(storage->data() + offset, length);
+	};
+	return col;
+}
+
+inline Column makePrebakedStringColumn(seastar::sstring&& name, seastar::sstring&& serialized_data) {
 	return makePrebakedRawColumn(std::move(name), seastar::sstring("String"), std::move(serialized_data));
 }
 
 // `type` must be a fixed-width 8-byte integer ClickHouse type whose native
 // wire layout is plain little-endian (Int64, UInt64, ...).
-inline Column makePrebakedIntColumn(seastar::sstring&& name, seastar::sstring type, std::string&& serialized_data) {
+inline Column makePrebakedIntColumn(seastar::sstring&& name, seastar::sstring type, seastar::sstring&& serialized_data) {
 	return makePrebakedRawColumn(std::move(name), std::move(type), std::move(serialized_data));
 }
 
-inline Column makePrebakedBoolColumn(seastar::sstring&& name, std::string&& serialized_data) {
+inline Column makePrebakedBoolColumn(seastar::sstring&& name, seastar::sstring&& serialized_data) {
 	return makePrebakedRawColumn(std::move(name), seastar::sstring("UInt8"), std::move(serialized_data));
 }
 
@@ -262,7 +280,7 @@ inline Column makeStringColumn(seastar::sstring name, std::vector<seastar::sstri
 	col.name = std::move(name);
 	col.type = seastar::sstring("String");
 	col.encoded_size = size;
-	col.encode = [values = std::move(values)] (std::string& out) {
+	col.encode = [values = std::move(values)] (seastar::sstring& out) {
 		for (auto& v : values) {
 			putString(out, v);
 		}
@@ -278,7 +296,7 @@ inline Column makeUInt64Column(seastar::sstring name, seastar::sstring type, std
 	col.encoded_size = values.size() * 8;
 	col.name = std::move(name);
 	col.type = std::move(type);
-	col.encode = [values = std::move(values)] (std::string& out) {
+	col.encode = [values = std::move(values)] (seastar::sstring& out) {
 		for (auto v : values) {
 			putUInt64(out, v);
 		}
@@ -359,7 +377,7 @@ public:
 	// back are discarded unless `outRows` is provided (used by tests to read
 	// back simple scalar results such as `SELECT count() ...`).
 	seastar::future<> executeQuery(seastar::sstring query, std::vector<std::vector<seastar::sstring>>* outRows = nullptr) {
-		std::string buf;
+		seastar::sstring buf;
 		appendQueryPacket(buf, nextQueryId(), query);
 		appendEmptyDataMarker(buf);
 		co_await _connection->send(std::move(buf));
@@ -393,7 +411,9 @@ public:
 		if (batch.empty()) {
 			co_return;
 		}
-		std::string queryText = "INSERT INTO " + std::move(table) + " (";
+		seastar::sstring queryText = "INSERT INTO ";
+		queryText += table;
+		queryText += " (";
 		for (size_t i = 0; i < batch.columns.size(); ++i) {
 			if (i) {
 				queryText += ", ";
@@ -401,8 +421,7 @@ public:
 			queryText.append(batch.columns[i].name.data(), batch.columns[i].name.size());
 		}
 		queryText += ") VALUES";
-		std::string queryBuf;
-		queryBuf.reserve(queryText.size() + 32);
+		seastar::sstring queryBuf;
 		appendQueryPacket(queryBuf, nextQueryId(), queryText);
 		appendEmptyDataMarker(queryBuf);
 		co_await _connection->send(std::move(queryBuf));
@@ -439,8 +458,7 @@ public:
 			expectedSize += col.encoded_size;
 		}
 
-		std::string dataBuf;
-		dataBuf.reserve(expectedSize);
+		seastar::sstring dataBuf;
 		putVarUInt(dataBuf, static_cast<uint64_t>(ClientPacket::Data));
 		putString(dataBuf, seastar::sstring());
 		appendDefaultBlockInfo(dataBuf);
@@ -453,8 +471,7 @@ public:
 		}
 		co_await _connection->send(std::move(dataBuf));
 
-		std::string endBuf;
-		endBuf.reserve(16);
+		seastar::sstring endBuf;
 		appendEmptyDataMarker(endBuf);
 		co_await _connection->send(std::move(endBuf));
 		co_await _connection->flush();
@@ -485,15 +502,15 @@ private:
 		return seastar::sstring();
 	}
 
-	static void appendDefaultBlockInfo(std::string& buf) {
+	static void appendDefaultBlockInfo(seastar::sstring& buf) {
 		putVarUInt(buf, 1);
-		buf.push_back(0); // is_overflows = 0
+		appendChar(buf, static_cast<char>(0)); // is_overflows = 0
 		putVarUInt(buf, 2);
 		putInt32(buf, -1); // bucket_number = -1
 		putVarUInt(buf, 0); // terminator
 	}
 
-	static void appendQueryPacket(std::string& buf, const seastar::sstring& queryId, const seastar::sstring& query) {
+	static void appendQueryPacket(seastar::sstring& buf, const seastar::sstring& queryId, const seastar::sstring& query) {
 		putVarUInt(buf, static_cast<uint64_t>(ClientPacket::Query));
 		putString(buf, queryId);
 		putString(buf, seastar::sstring()); // settings list terminator: no settings
@@ -506,7 +523,7 @@ private:
 		putString(buf, query);
 	}
 
-	static void appendEmptyDataMarker(std::string& buf) {
+	static void appendEmptyDataMarker(seastar::sstring& buf) {
 		putVarUInt(buf, static_cast<uint64_t>(ClientPacket::Data));
 		putString(buf, seastar::sstring());
 		appendDefaultBlockInfo(buf);
@@ -515,7 +532,7 @@ private:
 	}
 
 	seastar::future<> handshake(seastar::sstring dbname, seastar::sstring username, seastar::sstring password) {
-		std::string buf;
+		seastar::sstring buf;
 		putVarUInt(buf, static_cast<uint64_t>(ClientPacket::Hello));
 		putString(buf, seastar::sstring("distributed_logger"));
 		putVarUInt(buf, 1); // version_major

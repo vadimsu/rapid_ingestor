@@ -38,7 +38,12 @@ int main(int argc, char **argv){
 			seastar::lw_shared_ptr<RapidIngestor::Config> config = seastar::make_lw_shared<RapidIngestor::Config>(args["config"].as<seastar::sstring>());
 		seastar::engine().at_exit([] {
 			fmt::print("at_exist\n");
-			return gPrometheusServers.stop();
+			return seastar::parallel_for_each(listeners,
+				[](auto* listener) {
+					return listener->stop();
+				}).then([] {
+					return gPrometheusServers.stop();
+				});
                 });
 		fmt::print("main\n");
 		return gPrometheusServers.start().then([config] {
