@@ -20,7 +20,7 @@ public:
 
 	seastar::input_stream<char>& input() { return _input; }
 
-	seastar::future<> send(std::string buffer) {
+	seastar::future<> send(seastar::sstring buffer) {
 		if (_dead) {
 			return seastar::make_exception_future<>(
 				std::runtime_error("sink connection is closed"));
@@ -53,18 +53,26 @@ public:
 private:
 	seastar::future<> closeStreams(seastar::future<> tx) {
 		std::exception_ptr error;
+		// Abort pending reads and writes immediately. Closing the stream
+		// wrappers alone may wait for an operation that is blocked on the
+		// peer, preventing timeout recovery.
+		_socket.shutdown_input();
+		_socket.shutdown_output();
 		try {
-			co_await std::move(tx);
+			// Close the streams before waiting for a pending transmit. A
+			// blocked output flush must be interrupted by socket shutdown;
+			// waiting for it first can deadlock connection recovery.
+			co_await _input.close();
 		} catch (...) {
 			error = std::current_exception();
 		}
 		try {
-			co_await _input.close();
+			co_await _output.close();
 		} catch (...) {
 			if (!error) error = std::current_exception();
 		}
 		try {
-			co_await _output.close();
+			co_await std::move(tx);
 		} catch (...) {
 			if (!error) error = std::current_exception();
 		}
@@ -98,7 +106,7 @@ private:
 	seastar::connected_socket _socket;
 	seastar::input_stream<char> _input;
 	seastar::output_stream<char> _output;
-	std::deque<std::string> _queue;
+	std::deque<seastar::sstring> _queue;
 	seastar::future<> _tx_finished = seastar::make_ready_future<>();
 	bool _transmitting = false;
 	bool _dead = false;

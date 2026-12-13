@@ -66,8 +66,29 @@ python3 tests/system_test.py --duration 120 --clickhouse-reconnect
 Use `--clickhouse-buffer-test` to run a dedicated outage case: generators run
 for 30 seconds, ClickHouse and the generators are stopped, the test records
 the buffered row count, then restarts ClickHouse and verifies that the row
-increase after the restart matches the buffered count (without counting rows
-already present before the outage) and that the buffer is emptied.
+increase after the restart covers the buffered count (without counting rows
+already present before the outage), allowing a bounded number of in-flight
+inserts committed while ClickHouse is stopping, and that the buffer is emptied.
+
+For persistent buffering across collector restarts, use
+`--clickhouse-disk-spill-test`. It uses a temporary spill directory, stops the
+collector while ClickHouse is unavailable, restarts both processes, and checks
+that recovered batches drain and the spill files become empty. Sink
+configurations can enable the reusable persistent queue explicitly with
+`spill_path` and `spill_max_bytes`, for example:
+
+```json
+{
+  "spill_path": "/var/lib/rapid-ingestor/clickhouse.spool",
+  "spill_max_bytes": 1073741824
+}
+```
+
+Records are checksummed and recovered in FIFO order after a collector restart.
+The configured path is used as a prefix; the collector creates separate
+shard/sink files below that prefix so concurrent shards do not share a queue.
+The path must still be dedicated to one collector instance. Delivery remains at-least-once,
+so a lost acknowledgement can still result in a duplicate ClickHouse insert.
 
 Each phase reports the inserted row total and the collector's currently
 pending parser bytes. Pending bytes are diagnostic because a generator may be

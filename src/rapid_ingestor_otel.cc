@@ -52,7 +52,9 @@ const seastar::socket_address& OtelProtocol::getAddress(){ return _addr; }
 seastar::future<> OtelProtocol::stop(){
 	_closed = true;
 	_write_cv.signal();
-	co_await _connection->stop();
+	if (_connection) {
+		co_await _connection->stop();
+	}
 	co_return;
 }
 
@@ -210,6 +212,14 @@ void OtelProtocol::handle_logs_batch(
 void OtelProtocol::dispatch_otlp_request(StreamCtx* stream){
 	if (!stream) return;
 
+	if (!_sink) {
+		stream->recv_chunks.clear();
+		stream->total_recv_bytes = 0;
+		++_stats.fatalErrors;
+		send_grpc_error(stream->stream_id, GrpcStatus::Internal);
+		return;
+	}
+
 	switch (stream->signal) {
 		case OtlpSignal::Traces: {
 			opentelemetry::proto::collector::trace::v1::ExportTraceServiceRequest req;
@@ -342,14 +352,16 @@ seastar::future<> OtelProtocol::read_loop() {
 		if (rv < 0) {
 			throw std::runtime_error(nghttp2_strerror(rv));
 		}
-		if (_isOverloaded && _isOverloaded()) {
+		if (_isOverloaded && _isOverloaded() && _waitForCapacity) {
 			co_await _waitForCapacity();
 		}
 	}
 	} catch (...) {
 		_closed = true;
 		_write_cv.signal();
-		_connection->shutdown();
+		if (_connection) {
+			_connection->shutdown();
+		}
 		throw;
 	}
 	_closed = true;
@@ -391,7 +403,9 @@ seastar::future<> OtelProtocol::write_loop() {
 	}
 	} catch (...) {
 		_closed = true;
-		_connection->shutdown();
+		if (_connection) {
+			_connection->shutdown();
+		}
 		throw;
 	}
 	co_return;

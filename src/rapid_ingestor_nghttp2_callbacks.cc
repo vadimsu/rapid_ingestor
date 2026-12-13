@@ -68,6 +68,14 @@ int on_data_chunk_recv(nghttp2_session* session, uint8_t /*flags*/,
     stream->total_bytes += len;
 #else
     if (len == 0) return 0;
+    if (stream->total_recv_bytes > OtelProtocol::maxGrpcMessageBytes ||
+        len > OtelProtocol::maxGrpcMessageBytes - stream->total_recv_bytes) {
+        stream->recv_chunks.clear();
+        stream->total_recv_bytes = 0;
+        nghttp2_submit_rst_stream(session, NGHTTP2_FLAG_NONE, stream_id,
+                                  NGHTTP2_ENHANCE_YOUR_CALM);
+        return 0;
+    }
     // Compute offset inside the active Seastar temporary_buffer
     auto* base = reinterpret_cast<const uint8_t*>(otelProtocol->getCurrentBuf().get());
     size_t offset = static_cast<size_t>(data - base);

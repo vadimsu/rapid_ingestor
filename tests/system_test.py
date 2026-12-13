@@ -303,6 +303,23 @@ def wait_for_buffer_settle(log, timeout: int = 300) -> int:
     return last_progress[1]
 
 
+def spill_bytes(path: Path | None) -> int:
+    if path is None:
+        return 0
+    candidates = []
+    if path.exists():
+        candidates.append(path)
+        if path.is_file():
+            candidates.extend(path.parent.glob(path.name + ".*"))
+    else:
+        candidates.extend(path.parent.glob(path.name + ".*"))
+    return sum(
+        candidate.stat().st_size
+        for candidate in candidates
+        if candidate.is_file()
+    )
+
+
 def generated_rows(outputs: list[str]) -> int:
     total = 0
     for output in outputs:
@@ -375,7 +392,7 @@ def write_certificates(directory: Path) -> tuple[Path, Path, Path, Path, Path]:
 
 def collector_config(directory: Path, ca: Path, server_crt: Path,
                      server_key: Path, ports: dict[str, int],
-                     tables: dict[str, str]) -> Path:
+                     tables: dict[str, str], spill_path: Path | None = None) -> Path:
     source_limits = {
         "max_input_bytes": 0,
         "max_connections": 32,
@@ -448,7 +465,9 @@ def collector_config(directory: Path, ca: Path, server_crt: Path,
                 "backpressure_pause_rows":1000000,
                 "backpressure_resume_rows":400000,
                 "backpressure_pause_bytes":209715200,
-                "backpressure_resume_bytes":104857600
+                "backpressure_resume_bytes":104857600,
+                **({"spill_path": str(spill_path),
+                    "spill_max_bytes": 1073741824} if spill_path else {})
             },
             "forward_error": {
                 "type": "clickhouse",
@@ -465,7 +484,9 @@ def collector_config(directory: Path, ca: Path, server_crt: Path,
                 "backpressure_pause_rows":1000000,
                 "backpressure_resume_rows":400000,
                 "backpressure_pause_bytes":209715200,
-                "backpressure_resume_bytes":104857600
+                "backpressure_resume_bytes":104857600,
+                **({"spill_path": str(spill_path),
+                    "spill_max_bytes": 1073741824} if spill_path else {})
             },
             "otel": {
                 "type": "clickhouse",
@@ -484,7 +505,9 @@ def collector_config(directory: Path, ca: Path, server_crt: Path,
                 "backpressure_pause_rows":1000000,
                 "backpressure_resume_rows":400000,
                 "backpressure_pause_bytes":209715200,
-                "backpressure_resume_bytes":104857600
+                "backpressure_resume_bytes":104857600,
+                **({"spill_path": str(spill_path),
+                    "spill_max_bytes": 1073741824} if spill_path else {})
             },
             "prometheus": {
                 "type": "prometheus_exporter",
@@ -652,6 +675,11 @@ def main() -> None:
         help="stop ClickHouse and generators after 30 seconds and verify buffered rows drain",
     )
     parser.add_argument(
+        "--clickhouse-disk-spill-test",
+        action="store_true",
+        help="fill a persistent spill queue, restart collector and ClickHouse, then verify recovery",
+    )
+    parser.add_argument(
         "--clickhouse-outage-seconds",
         type=int,
         default=5,
@@ -693,12 +721,15 @@ def main() -> None:
     for executable in ("clickhouse-client", "openssl"):
         if not shutil.which(executable):
             raise SystemExit(f"missing executable: {executable}")
-    if (args.clickhouse_reconnect or args.clickhouse_buffer_test) and not shutil.which("systemctl"):
+    if (args.clickhouse_reconnect or args.clickhouse_buffer_test or
+            args.clickhouse_disk_spill_test) and not shutil.which("systemctl"):
         raise SystemExit(
             "--clickhouse-reconnect and --clickhouse-buffer-test require systemctl"
         )
-    if args.clickhouse_reconnect and args.clickhouse_buffer_test:
-        parser.error("--clickhouse-reconnect and --clickhouse-buffer-test are mutually exclusive")
+    if sum(bool(value) for value in (
+            args.clickhouse_reconnect, args.clickhouse_buffer_test,
+            args.clickhouse_disk_spill_test)) > 1:
+        parser.error("ClickHouse outage modes are mutually exclusive")
 
     with tempfile.TemporaryDirectory(prefix="rapid-ingestor-system-") as raw:
         directory = Path(raw)
@@ -743,7 +774,9 @@ def main() -> None:
             f"CREATE TABLE IF NOT EXISTS {database}.{table} (payload String) "
             "ENGINE = MergeTree ORDER BY tuple();"
             for table in tables.values())])
-        config = collector_config(directory, ca, server_crt, server_key, ports, tables)
+        spill_path = directory / "clickhouse-spill" if args.clickhouse_disk_spill_test else None
+        config = collector_config(
+            directory, ca, server_crt, server_key, ports, tables, spill_path)
         log_path = directory / "collector.log"
         with log_path.open("w+") as log:
             collector_command = [str(args.collector), "--config", str(config),
@@ -785,7 +818,8 @@ def main() -> None:
                     "--entries-per-batch", "50", "--connections", "2",
                 ]
                 duration_mode = (
-                    args.duration is not None or args.clickhouse_buffer_test
+                    args.duration is not None or args.clickhouse_buffer_test or
+                    args.clickhouse_disk_spill_test
                 )
                 generator_duration = (
                     args.duration if args.duration is not None else 30
@@ -879,7 +913,7 @@ def main() -> None:
                         flush=True,
                     )
 
-                if args.clickhouse_buffer_test:
+                if args.clickhouse_buffer_test or args.clickhouse_disk_spill_test:
                     initial_counts, initial_load_generated = run_load_phase(
                         "buffer outage",
                         drain=False,
@@ -897,6 +931,38 @@ def main() -> None:
                         f"ClickHouse rows: {before_total}",
                         flush=True,
                     )
+                    if args.clickhouse_disk_spill_test:
+                        spilled_before_restart = spill_bytes(spill_path)
+                        if spilled_before_restart == 0:
+                            raise RuntimeError(
+                                "disk spill test did not create any persistent spill data"
+                            )
+                        print(
+                            f"persistent spill before collector restart: "
+                            f"{spilled_before_restart} bytes",
+                            flush=True,
+                        )
+                        print(
+                            "stopping collector with ClickHouse down; "
+                            "restarting it with the same spill path",
+                            flush=True,
+                        )
+                        collector.terminate()
+                        try:
+                            collector.wait(timeout=10)
+                        except subprocess.TimeoutExpired:
+                            collector.kill()
+                            collector.wait()
+                        collector_command = [str(args.collector), "--config", str(config),
+                                             *SEASTAR_OPTIONS]
+                        if shutil.which("stdbuf"):
+                            collector_command = ["stdbuf", "-oL", "-eL", *collector_command]
+                        collector = subprocess.Popen(
+                            collector_command, stdout=log, stderr=subprocess.STDOUT,
+                            text=True, start_new_session=True)
+                        for port in ports.values():
+                            wait_for_port(port, collector, log)
+                        print("collector restarted; restarting ClickHouse", flush=True)
                     run(["systemctl", "start", args.clickhouse_service], timeout=60)
                     wait_for_clickhouse(database)
                     buffer_drain_timeout = max(args.drain_seconds, 300)
@@ -920,9 +986,21 @@ def main() -> None:
                             break
                         time.sleep(1)
                     if buffered_after_restart != 0:
+                        log.flush()
+                        log.seek(0)
+                        collector_log_tail = log.readlines()[-80:]
+                        print(
+                            "collector log tail at buffer-drain timeout:",
+                            flush=True,
+                        )
+                        print("".join(collector_log_tail), end="", flush=True)
                         raise RuntimeError(
                             "buffer test timed out before the buffer emptied: "
                             f"{buffered_after_restart} rows remain"
+                        )
+                    if args.clickhouse_disk_spill_test and spill_bytes(spill_path) != 0:
+                        raise RuntimeError(
+                            f"persistent spill did not empty: {spill_bytes(spill_path)} bytes remain"
                         )
                     after_inserted = sum(counts.values()) - before_total
                     print(
@@ -931,11 +1009,29 @@ def main() -> None:
                         "buffered rows: 0",
                         flush=True,
                     )
-                    if after_inserted != buffered_before_restart:
+                    in_flight_rows = after_inserted - buffered_before_restart
+                    allowed_in_flight_rows = max(
+                        10000, buffered_before_restart // 20
+                    )
+                    if in_flight_rows < 0:
                         raise RuntimeError(
-                            "buffer test row delta mismatch: "
+                            "buffer test lost rows: "
                             f"after restart inserted={after_inserted}, "
                             f"buffered={buffered_before_restart}"
+                        )
+                    if in_flight_rows > allowed_in_flight_rows:
+                        raise RuntimeError(
+                            "buffer test row delta exceeded the in-flight allowance: "
+                            f"after restart inserted={after_inserted}, "
+                            f"buffered={buffered_before_restart}, "
+                            f"in-flight={in_flight_rows}, "
+                            f"allowed={allowed_in_flight_rows}"
+                        )
+                    if in_flight_rows:
+                        print(
+                            f"buffer test accounted for {in_flight_rows} "
+                            "in-flight rows committed during ClickHouse shutdown",
+                            flush=True,
                         )
                     initial_counts = counts
                 else:

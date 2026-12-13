@@ -195,6 +195,10 @@ namespace RapidIngestor{
 		size_t max_batch_bytes = 10ull * 1024 * 1024;
 		size_t backpressure_pause_bytes = 8ull * 1024 * 1024;
 		size_t backpressure_resume_bytes = 4ull * 1024 * 1024;
+		// Optional durable queue for batches which failed delivery. An empty
+		// path preserves the in-memory-only behavior.
+		seastar::sstring spill_path;
+		size_t spill_max_bytes = 0;
 		// Single-column (whole-record) mode: ClickHouse column name the
 		// serialized record is written to (replaces the previously hardcoded
 		// "payload"), and its text encoding ("text" | "json"; empty = derive
@@ -634,6 +638,8 @@ namespace RapidIngestor{
 		        			value.value("backpressure_pause_bytes", sink.backpressure_pause_bytes);
 		        		sink.backpressure_resume_bytes =
 		        			value.value("backpressure_resume_bytes", sink.backpressure_resume_bytes);
+					sink.spill_path = string_value(value, "spill_path", sink.spill_path);
+					sink.spill_max_bytes = value.value("spill_max_bytes", sink.spill_max_bytes);
 		        		return sink;
 		        	}
 
@@ -921,6 +927,14 @@ throw std::invalid_argument(
 					if (backpressure_resume_bytes_it != it->end()){
 						sink.backpressure_resume_bytes = backpressure_resume_bytes_it->get<size_t>();
 					}
+					auto spill_path_it = it->find("spill_path");
+					if (spill_path_it != it->end()) {
+						auto spill_path = to_string(*spill_path_it);
+						sink.spill_path = spill_path.substr(1, spill_path.size() - 2);
+					}
+					auto spill_max_bytes_it = it->find("spill_max_bytes");
+					if (spill_max_bytes_it != it->end())
+						sink.spill_max_bytes = spill_max_bytes_it->get<size_t>();
 					auto columns_it = it->find("columns");
 					if (columns_it != it->end() && columns_it->is_array()){
 						for (auto col_it = columns_it->begin(); col_it != columns_it->end(); col_it++){

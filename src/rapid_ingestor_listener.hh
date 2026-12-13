@@ -25,6 +25,7 @@ namespace RapidIngestor{
 			Listener(): _protocol_type(FORWARD_PROTOCOL){
 			}
 			~Listener(){fmt::print("{} {}\n",__func__,__LINE__);}
+			seastar::future<> stop();
 			// `sink` is optional (database_type empty = no sink configured); when
 			// present, a per-shard ClickHouseSink is started before accepting any
 			// connections and wired into every accepted Protocol.

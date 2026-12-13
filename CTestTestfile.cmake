@@ -18,3 +18,5 @@ add_test([=[admission_control_test]=] "/home/vsuraev/rapid_ingestor/admission_co
 set_tests_properties([=[admission_control_test]=] PROPERTIES  _BACKTRACE_TRIPLES "/home/vsuraev/rapid_ingestor/CMakeLists.txt;137;add_test;/home/vsuraev/rapid_ingestor/CMakeLists.txt;0;")
 add_test([=[message_parser_regression_test]=] "/home/vsuraev/rapid_ingestor/message_parser_regression_test")
 set_tests_properties([=[message_parser_regression_test]=] PROPERTIES  _BACKTRACE_TRIPLES "/home/vsuraev/rapid_ingestor/CMakeLists.txt;151;add_test;/home/vsuraev/rapid_ingestor/CMakeLists.txt;0;")
+add_test([=[spill_queue_test]=] "/home/vsuraev/rapid_ingestor/spill_queue_test")
+set_tests_properties([=[spill_queue_test]=] PROPERTIES  _BACKTRACE_TRIPLES "/home/vsuraev/rapid_ingestor/CMakeLists.txt;162;add_test;/home/vsuraev/rapid_ingestor/CMakeLists.txt;0;")

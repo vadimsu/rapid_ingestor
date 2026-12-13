@@ -43,7 +43,7 @@
 #include "native_protocol.hh"
 #include "rapid_ingestor_config.hh"
 #include "rapid_ingestor_message_parser.hh"
-#include "rapid_ingestor_sink_buffer.hh"
+#include "rapid_ingestor_spill_queue.hh"
 
 namespace RapidIngestor {
 
@@ -74,12 +74,8 @@ struct ColumnState {
 	seastar::sstring target;
 	CHColumnType type = CHColumnType::String;
 	FieldEncoding encoding = FieldEncoding::Json;
-	std::string buffers[2];
+	seastar::sstring buffers[2];
 
-	void reserve(size_t bytes) {
-		buffers[0].reserve(bytes);
-		buffers[1].reserve(bytes);
-	}
 };
 
 // Bulk-inserts parsed Forward-protocol records into ClickHouse over the
@@ -139,9 +135,9 @@ private:
 	seastar::sstring _tlsKey;
 	seastar::sstring _tlsServerName;
 	seastar::lw_shared_ptr<ClickHouseNative::ClickHouseNativeConnection> _conn;
-	std::string _payloadColumnData[2];
+	seastar::sstring _payloadColumnData[2];
 	int _payloadColumnDataIdx;
-	std::string _scratchBuffer;
+	seastar::sstring _scratchBuffer;
 	std::vector<ColumnState> _columns;
 	size_t _pendingRows = 0;
 	size_t _pendingBytes = 0;
@@ -153,7 +149,7 @@ private:
 	std::chrono::milliseconds _reconnectBackoff{1000};
 	std::chrono::steady_clock::time_point _nextReconnectAttempt{};
 	bool _reconnectInProgress = false;
-	SinkBuffer<ClickHouseNative::ColumnBatch> _bufferedBatches;
+	PersistentSpillQueue _bufferedBatches;
 	uint64_t _bufferedBatchRows = 0;
 };
 
