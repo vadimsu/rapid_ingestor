@@ -106,6 +106,9 @@ private:
 	size_t _maxBatchBytes = 10ull * 1024 * 1024;
 	size_t _backpressurePauseBytes = 8ull * 1024 * 1024;
 	size_t _backpressureResumeBytes = 4ull * 1024 * 1024;
+	// Per-insertRows() client-side deadline (Sink::insert_timeout_seconds);
+	// 0 means wait indefinitely for ClickHouse to acknowledge the batch.
+	std::chrono::seconds _insertTimeout{5};
 	static constexpr std::chrono::milliseconds kFlushInterval{1000};
 
 	// Multi-column mode: writes exactly one value for every configured
@@ -119,6 +122,10 @@ private:
 	seastar::future<> onFlushTimer();
 	seastar::future<> reconnect();
 	void scheduleReconnect();
+	// Fire-and-forget flush() (size-triggered from add()/addColumns(), or to
+	// unblock waitForCapacity()): logs instead of silently dropping an
+	// exceptional future if flush() ever throws.
+	void triggerFlush();
 
 	seastar::sstring _table;
 	SinkMode _mode;

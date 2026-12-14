@@ -1,6 +1,8 @@
 #include <iostream>
 #include <memory>
+#include <stdexcept>
 
+#include "seastar/core/app-template.hh"
 #include "src/rapid_ingestor_listener.hh"
 
 namespace {
@@ -151,7 +153,7 @@ RapidIngestor::StackLogFrame boolean_frame(bool enabled) {
 
 }
 
-int main() {
+int run_tests() {
 	using namespace RapidIngestor;
 
 	PipelineComponentRegistry components;
@@ -162,6 +164,7 @@ int main() {
 	components.registerFactory("route", &route_factory);
 	components.registerFactory("memory_sink", &memory_factory);
 	components.registerPlugin("custom_plugin", &plugin_init, &plugin_factory);
+	PipelinePortRegistry ports;
 
 	auto plugin_info = components.pluginInfo("custom_plugin");
 	if (!plugin_info || plugin_info->name != "test_plugin" ||
@@ -169,6 +172,18 @@ int main() {
 		std::cerr << "plugin metadata was not registered\n";
 		return 1;
 	}
+
+	InternalMetricsSource metrics_source;
+	ComponentMetricsRegistry shared_metrics(&metrics_source);
+	PipelineGraph metrics_graph;
+	metrics_graph.add({"fluent_forward_in", "forward", {}});
+	metrics_graph.validate();
+	auto second_metrics_graph = metrics_graph;
+	PipelineRouter first_metrics_router({}, std::move(metrics_graph),
+		"fluent_forward_in", &metrics_source, shared_metrics, components, ports);
+	PipelineRouter second_metrics_router({}, std::move(second_metrics_graph),
+		"fluent_forward_in", &metrics_source, shared_metrics, components, ports);
+
 	PipelineComponent plugin_component{"plugin", "custom_plugin", {}};
 	plugin_component.plugin_config = {{"field", "status"}};
 	auto plugin_instance = components.create(plugin_component, nullptr);
@@ -177,7 +192,6 @@ int main() {
 		return 1;
 	}
 
-	PipelinePortRegistry ports;
 	ports.registerPort("opentelemetry", "traces", "otel.trace");
 
 	PipelineGraph plugin_graph;
@@ -304,4 +318,15 @@ int main() {
 
 	std::cout << "pipeline router factory tests passed\n";
 	return 0;
+}
+
+int main(int argc, char** argv) {
+	seastar::app_template app;
+	return app.run(argc, argv, [] {
+		if (run_tests() != 0) {
+			return seastar::make_exception_future<>(
+				std::runtime_error("pipeline router factory test failed"));
+		}
+		return seastar::make_ready_future<>();
+	});
 }

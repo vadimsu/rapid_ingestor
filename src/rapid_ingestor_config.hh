@@ -195,6 +195,9 @@ namespace RapidIngestor{
 		size_t max_batch_bytes = 10ull * 1024 * 1024;
 		size_t backpressure_pause_bytes = 8ull * 1024 * 1024;
 		size_t backpressure_resume_bytes = 4ull * 1024 * 1024;
+		// Per-insertRows() client-side deadline. 0 disables the timeout
+		// (wait indefinitely for ClickHouse to acknowledge the batch).
+		uint32_t insert_timeout_seconds = 5;
 		// Optional durable queue for batches which failed delivery. An empty
 		// path preserves the in-memory-only behavior.
 		seastar::sstring spill_path;
@@ -638,6 +641,8 @@ namespace RapidIngestor{
 		        			value.value("backpressure_pause_bytes", sink.backpressure_pause_bytes);
 		        		sink.backpressure_resume_bytes =
 		        			value.value("backpressure_resume_bytes", sink.backpressure_resume_bytes);
+		        		sink.insert_timeout_seconds =
+		        			value.value("insert_timeout_seconds", sink.insert_timeout_seconds);
 					sink.spill_path = string_value(value, "spill_path", sink.spill_path);
 					sink.spill_max_bytes = value.value("spill_max_bytes", sink.spill_max_bytes);
 		        		return sink;
@@ -926,6 +931,10 @@ throw std::invalid_argument(
 					auto backpressure_resume_bytes_it = it->find("backpressure_resume_bytes");
 					if (backpressure_resume_bytes_it != it->end()){
 						sink.backpressure_resume_bytes = backpressure_resume_bytes_it->get<size_t>();
+					}
+					auto insert_timeout_seconds_it = it->find("insert_timeout_seconds");
+					if (insert_timeout_seconds_it != it->end()){
+						sink.insert_timeout_seconds = insert_timeout_seconds_it->get<uint32_t>();
 					}
 					auto spill_path_it = it->find("spill_path");
 					if (spill_path_it != it->end()) {

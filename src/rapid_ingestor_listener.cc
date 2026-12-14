@@ -33,7 +33,8 @@ seastar::future<> Listener::listen(seastar::sstring ip, uint16_t port,
 	seastar::sstring key, seastar::sstring cert, seastar::sstring trusted,
 	size_t max_input_bytes, size_t max_connections,
 	size_t rate_limit_bytes_per_second, size_t rate_limit_burst_bytes,
-	const InternalMetricsSource* metrics_source) {
+	const InternalMetricsSource* metrics_source,
+	ComponentMetricsRegistry* component_metrics) {
 	try {
 		const auto source_identity = spillSourceIdentity(source_id, protocol_type, port);
 		for (auto& sink : sinks) {
@@ -42,9 +43,15 @@ seastar::future<> Listener::listen(seastar::sstring ip, uint16_t port,
 					"{}.source{:016x}", sink.spill_path, source_identity);
 			}
 		}
-		_router = seastar::make_lw_shared<PipelineRouter>(
-			std::move(sinks), std::move(graph), std::move(source_id),
-			metrics_source);
+		if (component_metrics) {
+			_router = seastar::make_lw_shared<PipelineRouter>(
+				std::move(sinks), std::move(graph), std::move(source_id),
+				metrics_source, *component_metrics);
+		} else {
+			_router = seastar::make_lw_shared<PipelineRouter>(
+				std::move(sinks), std::move(graph), std::move(source_id),
+				metrics_source);
+		}
 	} catch (...) {
 		fmt::print(stderr, "pipeline router construction failed for {}:{} ({})\n",
 			ip, port, protocol_type);

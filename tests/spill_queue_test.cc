@@ -44,6 +44,22 @@ seastar::future<> run_test() {
 		co_await queue.recover();
 		assert(queue.empty());
 	}
+	{
+		// An empty path (spill_path unset) must behave as an in-memory-only
+		// FIFO: push()/pop() must not touch the filesystem at all, so they
+		// must not throw even though the path is empty.
+		RapidIngestor::PersistentSpillQueue queue(std::filesystem::path{}, 64);
+		assert(!queue.enabled());
+		co_await queue.recover();
+		co_await queue.push("first");
+		co_await queue.push(std::string("second\0value", 12));
+		assert(queue.size() == 2 && queue.bytes() == 17);
+		assert(queue.front() == "first");
+		co_await queue.pop();
+		assert(queue.front() == std::string("second\0value", 12));
+		co_await queue.pop();
+		assert(queue.empty());
+	}
 	std::filesystem::remove(path, ignored);
 	co_return;
 }

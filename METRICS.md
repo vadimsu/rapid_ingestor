@@ -66,11 +66,19 @@ Notes on filtering and cardinality:
   wildcard. An empty `include` means "every component". An excluded
   component does not register any series at all, rather than merely hiding
   them from scrapes.
+- Do not set `include` to `"rapid_ingestor_*"` to select the collector's
+  metrics. That pattern matches component IDs, and this repository's
+  component IDs do not start with `rapid_ingestor_`; it excludes every
+  component, so there is no metric for `__name__` to return. Use `[]` for all
+  components or, for example, `["clickhouse_fluent_ok_tls"]` to register
+  metrics only for that named sink.
 - `collection_interval` and `shard_label` are parsed and validated today but
   are not yet wired into the counters above: both counters update live as
   records flow (not on a polling interval), and the per-shard label is
   always Seastar's built-in `shard` label regardless of the configured
   `shard_label` value. Treat both fields as reserved for a future release.
+- Component counters are shared across input listeners on each shard, so a
+  component reached by multiple sources reports their combined record counts.
 
 ## Framework (Seastar) metrics
 
@@ -92,6 +100,78 @@ These names, their exact fields, and their labels are defined by Seastar and
 can change between Seastar versions; scrape a running collector's `/metrics`
 directly for the authoritative, current list rather than relying on this
 summary.
+
+### Getting only `rapid_ingestor_component_*` metrics
+
+There's no configuration flag that suppresses Seastar's own metrics at the
+source - `internal_metrics`'s `include`/`exclude` only controls which
+*components* register a `component_*` series in the first place, not which
+groups are exported. To get only the pipeline counters, filter at scrape
+time instead, using Seastar's built-in `__name__` query parameter (matched
+against the metric family name **before** the `rapid_ingestor` prefix is
+added, so match on `component_*`, not `rapid_ingestor_component_*`):
+
+```sh
+curl 'http://127.0.0.1:9090/metrics?__name__=component_*'
+```
+
+A trailing `*` means prefix match (Prometheus URL-encodes a literal `*` as
+`%2A`; both forms work). This returns only the `dispatched_total`/
+`sink_records_total` series for every registered component and excludes
+`reactor`, `memory`, `httpd`, etc. entirely - verified against a running
+collector: the unfiltered endpoint returned 223 series, the filtered one
+returned only the 8 `component_*` series (one `dispatched_total` +
+`sink_records_total` pair per component, per shard).
+
+### Filtering to one specific component
+
+The same `__name__` matching applies to a single component: it must still
+be prefixed with `component_`, and because the counter name
+(`_dispatched_total`/`_sink_records_total`) is part of the family name, a
+query for the bare component id needs a trailing `*` (or you can spell out
+the exact series). Given a sink named `clickhouse_fluent_ok_tls`:
+
+```sh
+# WRONG - matches nothing: no exact family is just "component_<id>" or "<id>"
+curl 'http://127.0.0.1:9090/metrics?__name__=component_clickhouse_fluent_ok_tls'
+curl 'http://127.0.0.1:9090/metrics?__name__=clickhouse_fluent_ok_tls'
+
+# RIGHT - prefix match: both counters, all shards, for that one component
+curl 'http://127.0.0.1:9090/metrics?__name__=component_clickhouse_fluent_ok_tls*'
+
+# RIGHT - exact match: one specific series
+curl 'http://127.0.0.1:9090/metrics?__name__=component_clickhouse_fluent_ok_tls_dispatched_total'
+```
+
+The component must also be included when the metrics registry is configured.
+For example, the benchmark config's `internal_metrics` source should have
+`"include": []` (all components) or
+`"include": ["clickhouse_fluent_ok_tls"]` (just this sink) for these queries
+to return anything.
+
+If Prometheus itself is doing the scraping (rather than an ad hoc `curl`),
+configure the same query parameter on the scrape job:
+
+```yaml
+scrape_configs:
+  - job_name: rapid_ingestor
+    metrics_path: /metrics
+    params:
+      __name__: ['component_*']
+    static_configs:
+      - targets: ['127.0.0.1:9090']
+```
+
+or, if you'd rather filter after scraping (e.g. to keep Seastar's metrics
+under a different job), use `metric_relabel_configs` to drop everything that
+isn't `rapid_ingestor_component_*`:
+
+```yaml
+    metric_relabel_configs:
+      - source_labels: [__name__]
+        regex: 'rapid_ingestor_component_.*'
+        action: keep
+```
 
 ## Non-Prometheus diagnostics
 

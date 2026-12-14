@@ -68,13 +68,22 @@ public:
 		if (_max_bytes && value.size() > _max_bytes - _bytes) {
 			throw std::length_error("spill queue capacity exceeded");
 		}
-		if (_needsRewrite) {
-			co_await rewrite();
+		// With no configured path the queue is still used as an in-memory
+		// FIFO (see ClickHouseSink::flush()), just without durability across
+		// restarts - skip the file I/O rather than opening an empty path.
+		if (enabled()) {
+			if (_needsRewrite) {
+				co_await rewrite();
+			}
+			auto record = seastar::make_lw_shared<seastar::sstring>(std::move(value));
+			co_await append(*record);
+			_records.push_back(std::move(record));
+			_bytes += _records.back()->size();
+		} else {
+			auto record = seastar::make_lw_shared<seastar::sstring>(std::move(value));
+			_records.push_back(std::move(record));
+			_bytes += _records.back()->size();
 		}
-		auto record = seastar::make_lw_shared<seastar::sstring>(std::move(value));
-		co_await append(*record);
-		_records.push_back(std::move(record));
-		_bytes += _records.back()->size();
 	}
 
 	const seastar::sstring& front() const {

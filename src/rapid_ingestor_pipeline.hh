@@ -331,6 +331,12 @@ public:
 		const PipelinePortRegistry& ports = defaultPorts());
 	PipelineRouter(std::vector<Sink> sinks, PipelineGraph graph,
 		seastar::sstring source_id,
+		const InternalMetricsSource* metrics_source,
+		ComponentMetricsRegistry& shared_metrics,
+		const PipelineComponentRegistry& components = defaultComponents(),
+		const PipelinePortRegistry& ports = defaultPorts());
+	PipelineRouter(std::vector<Sink> sinks, PipelineGraph graph,
+		seastar::sstring source_id,
 		const PipelineComponentRegistry& components,
 		const PipelinePortRegistry& ports);
 
@@ -349,11 +355,18 @@ private:
 	std::unordered_map<seastar::sstring, size_t> _stage_by_id;
 	std::vector<PipelineComponent> _components;
 	ComponentMetricsRegistry _metrics;
+	ComponentMetricsRegistry* _metrics_registry;
 	PipelineExecutionPlan _plan;
 	seastar::sstring _source_id;
 	size_t _source_stage = 0;
 	bool _has_source_stage = false;
 
+	PipelineRouter(std::vector<Sink> sinks, PipelineGraph graph,
+		seastar::sstring source_id,
+		const InternalMetricsSource* metrics_source,
+		const PipelineComponentRegistry& components,
+		const PipelinePortRegistry& ports,
+		ComponentMetricsRegistry* shared_metrics);
 	static const PipelineComponentRegistry& defaultComponents();
 	static const PipelinePortRegistry& defaultPorts();
 };

@@ -402,7 +402,8 @@ schema are ignored.
 {
   "max_batch_bytes": 10485760,
   "backpressure_pause_bytes": 8388608,
-  "backpressure_resume_bytes": 4194304
+  "backpressure_resume_bytes": 4194304,
+  "insert_timeout_seconds": 5
 }
 ```
 
@@ -411,6 +412,7 @@ schema are ignored.
 | `max_batch_bytes` | `10 MiB` | Pending-batch byte threshold that triggers an immediate flush. A 1-second periodic timer also flushes regardless of size. |
 | `backpressure_pause_bytes` | `8 MiB` | Pending (unflushed) bytes at which the sink signals upstream backpressure. |
 | `backpressure_resume_bytes` | `4 MiB` | Pending bytes at which backpressure is released. |
+| `insert_timeout_seconds` | `5` | Client-side deadline for a single `insertRows()` call. If ClickHouse doesn't acknowledge a batch within this many seconds, the sink logs `insert into '<table>' failed: timedout; connection lost`, closes the connection, and reconnects with exponential backoff - the batch itself is kept and retried. Set to `0` to disable the deadline and wait indefinitely; raise it if large batches/TLS/a loaded ClickHouse server routinely need more than the default 5s to acknowledge an insert. |
 
 Row-count batching knobs (e.g. `max_rows_per_insert`, `max_batch_rows`,
 `backpressure_pause_rows`/`backpressure_resume_rows`) are **not** implemented

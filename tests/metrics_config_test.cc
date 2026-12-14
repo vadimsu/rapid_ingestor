@@ -49,6 +49,7 @@ seastar::future<> check(const std::string& path, bool should_succeed) {
 		return seastar::make_ready_future<>();
 	});
 }
+
 }
 
 int main(int argc, char** argv) {

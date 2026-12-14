@@ -321,10 +321,29 @@ PipelineRouter::PipelineRouter(std::vector<Sink> sinks, PipelineGraph graph,
 	const InternalMetricsSource* metrics_source,
 	const PipelineComponentRegistry& components,
 	const PipelinePortRegistry& ports)
+	: PipelineRouter(std::move(sinks), std::move(graph), std::move(source_id),
+		metrics_source, components, ports, nullptr) {}
+
+PipelineRouter::PipelineRouter(std::vector<Sink> sinks, PipelineGraph graph,
+	seastar::sstring source_id,
+	const InternalMetricsSource* metrics_source,
+	ComponentMetricsRegistry& shared_metrics,
+	const PipelineComponentRegistry& components,
+	const PipelinePortRegistry& ports)
+	: PipelineRouter(std::move(sinks), std::move(graph), std::move(source_id),
+		metrics_source, components, ports, &shared_metrics) {}
+
+PipelineRouter::PipelineRouter(std::vector<Sink> sinks, PipelineGraph graph,
+	seastar::sstring source_id,
+	const InternalMetricsSource* metrics_source,
+	const PipelineComponentRegistry& components,
+	const PipelinePortRegistry& ports,
+	ComponentMetricsRegistry* shared_metrics)
 	: _components(graph.components()), _source_id(std::move(source_id)),
-	  _metrics(metrics_source), _plan() {
+	  _metrics(metrics_source),
+	  _metrics_registry(shared_metrics ? shared_metrics : &_metrics), _plan() {
 	for (const auto& component : _components) {
-		_metrics.registerComponent(component.id);
+		_metrics_registry->registerComponent(component.id);
 	}
 	PipelinePortRegistry effective_ports = ports;
 	for (const auto& component : _components) {
@@ -412,7 +431,8 @@ PipelineRouter::PipelineRouter(std::vector<Sink> sinks, PipelineGraph graph,
 		_instance_by_id.emplace(component.id, index);
 		_stage_by_id.emplace(component.id,
 			_plan.addNode(_instances.back().process, _instances.back().state,
-				_instances.back().pluginProcess, _metrics.handle(component.id),
+				_instances.back().pluginProcess,
+				_metrics_registry->handle(component.id),
 				component.is_sink));
 	}
 

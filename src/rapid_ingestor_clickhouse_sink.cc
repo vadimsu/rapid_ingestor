@@ -11,8 +11,6 @@ namespace RapidIngestor {
 
 namespace {
 
-constexpr auto kInsertTimeout = std::chrono::seconds(5);
-
 uint64_t spillIdentity(const Sink& config) {
 	uint64_t hash = 1469598103934665603ull;
 	auto add = [&hash](std::string_view value) {
@@ -297,6 +295,7 @@ ClickHouseSink::ClickHouseSink(const Sink& config)
 		, _maxBatchBytes(config.max_batch_bytes)
 		, _backpressurePauseBytes(config.backpressure_pause_bytes)
 		, _backpressureResumeBytes(config.backpressure_resume_bytes)
+		, _insertTimeout(config.insert_timeout_seconds)
 		, _pendingRows(0)
 		, _pendingBytes(0)
 		, _bufferedBatches(shardSpillPath(config),
@@ -448,6 +447,18 @@ seastar::future<> ClickHouseSink::onFlushTimer() {
 	}
 }
 
+void ClickHouseSink::triggerFlush() {
+	(void)flush().handle_exception([] (std::exception_ptr error) {
+		try {
+			std::rethrow_exception(error);
+		} catch (const std::exception& e) {
+			fmt::print(stderr, "ClickHouse sink: size-triggered flush failed: {}\n", e.what());
+		} catch (...) {
+			fmt::print(stderr, "ClickHouse sink: size-triggered flush failed\n");
+		}
+	});
+}
+
 seastar::future<> ClickHouseSink::reconnect() {
 	auto now = std::chrono::steady_clock::now();
 	if (_conn || _reconnectInProgress || now < _nextReconnectAttempt) {
@@ -558,7 +569,7 @@ void ClickHouseSink::add(std::string_view tag, const StackLogFrame& frame) {
 	_pendingRows++;
 	_pendingBytes += size;
 	if (_pendingBytes >= _maxBatchBytes) {
-		(void)flush();
+		triggerFlush();
 	}
 }
 
@@ -567,7 +578,7 @@ bool ClickHouseSink::isOverloaded() const {
 }
 
 seastar::future<> ClickHouseSink::waitForCapacity() {
-	(void)flush();
+	triggerFlush();
 	co_await _capacityAvailable.wait([this] {
 		return _pendingBytes + _bufferedBatches.bytes() < _backpressureResumeBytes;
 	});
@@ -623,7 +634,7 @@ void ClickHouseSink::addColumns(const StackLogFrame& frame) {
 	_pendingRows++;
 	_pendingBytes += bytes_added;
 	if (_pendingBytes >= _maxBatchBytes) {
-		(void)flush();
+		triggerFlush();
 	}
 }
 
@@ -671,8 +682,23 @@ seastar::future<> ClickHouseSink::flush() {
 					col.buffers[idx] = {};
 				}
 			}
-			co_await _bufferedBatches.push(serializeBatch(pending));
-			_bufferedBatchRows += pending.rows;
+			// push() can throw (e.g. the in-memory/spill queue is at its
+			// byte cap). Either way this batch's slot in the active buffer
+			// is being vacated, so the pending counters must be reset and
+			// capacity released regardless of outcome - otherwise a failed
+			// push leaves _pendingRows permanently desynced from the
+			// (already-moved-from) active buffers.
+			try {
+				co_await _bufferedBatches.push(serializeBatch(pending));
+				_bufferedBatchRows += pending.rows;
+			} catch (const std::exception& e) {
+				fmt::print(stderr, "ClickHouse sink: dropping {} buffered rows "
+					"for '{}' - buffered queue is full: {}\n",
+					pending.rows, _table, e.what());
+			} catch (...) {
+				fmt::print(stderr, "ClickHouse sink: dropping {} buffered rows "
+					"for '{}' - buffered queue is full\n", pending.rows, _table);
+			}
 			_pendingRows = 0;
 			_pendingBytes = 0;
 			_capacityAvailable.broadcast();
@@ -751,9 +777,13 @@ seastar::future<> ClickHouseSink::flush() {
 	bool inserted = false;
 	std::exception_ptr insert_error;
 	try {
-		co_await seastar::with_timeout(
-			std::chrono::steady_clock::now() + kInsertTimeout,
-			_conn->insertRows(_table, batch));
+		if (_insertTimeout.count() > 0) {
+			co_await seastar::with_timeout(
+				std::chrono::steady_clock::now() + _insertTimeout,
+				_conn->insertRows(_table, batch));
+		} else {
+			co_await _conn->insertRows(_table, batch);
+		}
 		inserted = true;
 	} catch (...) {
 		insert_error = std::current_exception();
@@ -797,8 +827,22 @@ seastar::future<> ClickHouseSink::flush() {
 		// Keep the exact failed batch. It is retried by the next timer tick;
 		// importantly, rowsInserted is not advanced for failed delivery.
 		if (!retrying) {
-			co_await _bufferedBatches.push(serializeBatch(batch));
-			_bufferedBatchRows += rows;
+			// Same reasoning as the no-connection branch above: push() can
+			// throw if the buffered queue is full. _pendingRows/_pendingBytes
+			// for this batch were already vacated (_pendingRows at line
+			// above, _pendingBytes here) regardless of whether push()
+			// durably keeps the batch or it has to be dropped.
+			try {
+				co_await _bufferedBatches.push(serializeBatch(batch));
+				_bufferedBatchRows += rows;
+			} catch (const std::exception& e) {
+				fmt::print(stderr, "ClickHouse sink: dropping {} rows for '{}' "
+					"- buffered queue is full: {}\n", rows, table, e.what());
+			} catch (...) {
+				fmt::print(stderr, "ClickHouse sink: dropping {} rows for '{}' "
+					"- buffered queue is full\n", rows, table);
+			}
+			_pendingBytes = 0;
 		} else {
 			_bufferedBatchRows += rows;
 		}

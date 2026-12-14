@@ -20,6 +20,7 @@ std::vector<seastar::sharded<RapidIngestor::Listener>*> listeners;
 std::vector<seastar::timer<>> statsTimers;
 RapidIngestor::RapidIngestorStats gMessagesProcessed;
 seastar::sharded<seastar::httpd::http_server_control> gPrometheusServers;
+seastar::sharded<RapidIngestor::ComponentMetricsRegistry> gComponentMetrics;
 
 seastar::future<RapidIngestor::RapidIngestorStats> get_all_stats(seastar::sharded<RapidIngestor::Listener>* listener){
 	return listener->map_reduce(seastar::adder<RapidIngestor::RapidIngestorStats>(),&RapidIngestor::Listener::getStats);
@@ -42,12 +43,22 @@ int main(int argc, char **argv){
 				[](auto* listener) {
 					return listener->stop();
 				}).then([] {
+					return gComponentMetrics.stop();
+				}).then([] {
 					return gPrometheusServers.stop();
 				});
                 });
 		fmt::print("main\n");
-		return gPrometheusServers.start().then([config] {
+		return gPrometheusServers.start().then([] {
+			return gComponentMetrics.start();
+		}).then([config] {
 			return config->read();
+		}).then([config] {
+			const auto* metrics_source = config->getInternalMetricsSource();
+			return gComponentMetrics.invoke_on_all(
+				[metrics_source](RapidIngestor::ComponentMetricsRegistry& metrics) {
+					metrics.configure(metrics_source);
+				});
 		}).then([config]{
 				auto exporter = config->getPrometheusExporterSink();
 				seastar::future<> exporter_start =
@@ -114,7 +125,8 @@ int main(int argc, char **argv){
 							[sink_configs = std::move(sink_configs),
 							 pipeline = std::move(pipeline), source, source_id,
 							 config,
-							 metrics_source = config->getInternalMetricsSource()]
+							 metrics_source = config->getInternalMetricsSource(),
+							 component_metrics = &gComponentMetrics]
 							(RapidIngestor::Listener& local_listener) mutable {
 							return local_listener.listen(
 								source.ipaddr, source.port, sink_configs, pipeline,
@@ -123,7 +135,7 @@ int main(int argc, char **argv){
 								source.max_input_bytes, source.max_connections,
 								source.rate_limit_bytes_per_second,
 								source.rate_limit_burst_bytes,
-								metrics_source);
+								metrics_source, &component_metrics->local());
 							}).handle_exception(
 							[source](std::exception_ptr ep) {
 							try {
