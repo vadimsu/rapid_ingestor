@@ -1,0 +1,25 @@
+{
+  "_comment": "Multi-column/superset-schema mode: the incoming record is a superset of this explicit column schema. 'source' is the field looked up in the record; 'target_column' (defaults to 'source') is the ClickHouse column it's written to; 'type' is string|int64|bool; 'encoding' (text|json, default json) only applies to string columns and controls how a non-string value is coerced to text. The sink creates the table directly from this schema instead of a single payload column.",
+  "sources": {
+    "forward_in": {
+      "type": "fluent_forward",
+      "tcp": { "address": "127.0.0.1:24224" }
+    }
+  },
+  "sinks": {
+    "clickhouse": {
+      "type": "clickhouse",
+      "inputs": ["forward_in"],
+      "database_table": "multicolumn_events",
+      "host": "127.0.0.1",
+      "port": 9000,
+      "dbname": "default",
+      "columns": [
+        { "source": "level", "target_column": "level", "type": "string" },
+        { "source": "duration_ms", "target_column": "duration_ms", "type": "int64" },
+        { "source": "success", "target_column": "ok", "type": "bool" },
+        { "source": "ctx", "target_column": "context_json", "type": "string", "encoding": "json" }
+      ]
+    }
+  }
+}

@@ -1,0 +1,41 @@
+{
+  "_comment": "Plain and mutual-TLS Forward/OTLP sources, writing into a ClickHouse sink secured with native-protocol TLS and client credentials. Generate the referenced PEM files with benchmarking/generate_certificates.sh.",
+  "sources": {
+    "forward_plain": {
+      "type": "fluent_forward",
+      "tcp": { "address": "127.0.0.1:24224" }
+    },
+    "forward_mtls": {
+      "type": "fluent_forward",
+      "payload_protocol": "forward",
+      "transport": "tls",
+      "tcp": { "address": "127.0.0.1:24225" },
+      "certificate": "mtls_server.crt",
+      "key": "mtls_server.key",
+      "trusted": "mtls_ca.crt"
+    },
+    "otel_mtls": {
+      "type": "opentelemetry",
+      "payload_protocol": "otel",
+      "transport": "tls",
+      "grpc": { "address": "127.0.0.1:8889" },
+      "certificate": "mtls_server.crt",
+      "key": "mtls_server.key",
+      "trusted": "mtls_ca.crt"
+    }
+  },
+  "sinks": {
+    "clickhouse_tls": {
+      "type": "clickhouse",
+      "inputs": ["forward_plain", "forward_mtls", "otel_mtls.traces"],
+      "database_table": "events",
+      "host": "127.0.0.1",
+      "port": 9440,
+      "tls": true,
+      "tls_ca": "mtls_ca.crt",
+      "tls_cert": "mtls_client.crt",
+      "tls_key": "mtls_client.key",
+      "tls_server_name": "127.0.0.1"
+    }
+  }
+}

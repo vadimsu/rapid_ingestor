@@ -1,0 +1,32 @@
+{
+  "_comment": "Legacy flat-array format: a TCP Forward source and a Unix-domain-socket Forward source (named/pipeline sources don't support Unix sockets yet), both feeding every configured sink. 'protocol' must be the exact literal 'forward' or 'otel' here; it is not normalized the way the named format's 'type'/'protocol' fields are.",
+  "sources": [
+    {
+      "protocol": "forward",
+      "ip": "127.0.0.1",
+      "port": "24224",
+      "max_input_bytes": 0,
+      "max_connections": 1024,
+      "rate_limit_bytes_per_second": 104857600,
+      "rate_limit_burst_bytes": 16777216
+    },
+    {
+      "protocol": "forward",
+      "path": "/tmp/rapid_ingestor_forward.sock",
+      "port": "0",
+      "max_input_bytes": 0,
+      "max_connections": 1024
+    }
+  ],
+  "sinks": [
+    {
+      "database_type": "clickhouse",
+      "database_table": "events",
+      "host": "127.0.0.1",
+      "port": 9000,
+      "dbname": "default",
+      "username": "default",
+      "password": "default"
+    }
+  ]
+}
