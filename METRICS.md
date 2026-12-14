@@ -53,7 +53,26 @@ rapid_ingestor_component_<component-id>_dispatched_total{shard="0"} 42
 | Metric | Type | Registered on | Description |
 |---|---|---|---|
 | `rapid_ingestor_component_<component-id>_dispatched_total` | counter | every included source, transform, and sink | Records dispatched into that component since process start, on that shard. For a source this is everything it received; for a transform, everything that reached it (whether or not it then passes its own condition downstream); for a sink, everything the sink received for insertion. |
-| `rapid_ingestor_component_<component-id>_sink_records_total` | counter | every included **sink** component | Records delivered to that sink. Increments together with, and equals, that sink's own `dispatched_total`. It is always `0` for source and transform components - only `dispatched_total` is meaningful there. |
+| `rapid_ingestor_component_<component-id>_sink_records_total` | counter | every included **sink** component | Records delivered to that sink. |
+| `rapid_ingestor_component_<component-id>_messages_received_total` | counter | sources | Messages received/parsed by the source protocol. |
+| `rapid_ingestor_component_<component-id>_bytes_received_total` | counter | sources | Payload bytes received by the source. |
+| `rapid_ingestor_component_<component-id>_parse_failures_total` | counter | sources | Fatal protocol or parse failures. |
+| `rapid_ingestor_component_<component-id>_active_connections` | gauge | sources | Current accepted connections. |
+| `rapid_ingestor_component_<component-id>_disconnects_total` | counter | sources | Connections that completed or disconnected. |
+| `rapid_ingestor_component_<component-id>_unparsed_bytes` | gauge | sources | Bytes currently retained by the parser while waiting for a complete message. |
+| `rapid_ingestor_component_<component-id>_records_received_total` | counter | every included component | Records entering the component. |
+| `rapid_ingestor_component_<component-id>_records_matched_total` | counter | filters and routes | Records matching a filter predicate or route branch. |
+| `rapid_ingestor_component_<component-id>_records_dropped_total` | counter | filters and routes | Records rejected by a filter or by all route branches. |
+| `rapid_ingestor_component_<component-id>_records_emitted_total` | counter | every included component | Records emitted along downstream edges. |
+| `rapid_ingestor_component_<component-id>_rows_inserted_total` | counter | ClickHouse sinks | Rows acknowledged by ClickHouse. |
+| `rapid_ingestor_component_<component-id>_rows_pending` | gauge | ClickHouse sinks | Rows in pending, buffered, or in-flight batches. |
+| `rapid_ingestor_component_<component-id>_flush_total` | counter | ClickHouse sinks | Flush attempts. |
+| `rapid_ingestor_component_<component-id>_flush_failures_total` | counter | ClickHouse sinks | Flushes whose insert failed. |
+| `rapid_ingestor_component_<component-id>_retry_total` | counter | ClickHouse sinks | Reconnect or failed-insert retry attempts. |
+| `rapid_ingestor_component_<component-id>_connection_state` | gauge | ClickHouse sinks | `1` when connected, `0` when disconnected. |
+| `rapid_ingestor_component_<component-id>_backpressure_state` | gauge | ClickHouse sinks | `1` when the sink is above its pause threshold, otherwise `0`. |
+| `rapid_ingestor_component_<component-id>_insert_latency_nanoseconds_total` | counter | ClickHouse sinks | Accumulated wall-clock time spent awaiting ClickHouse inserts. Divide by the corresponding flush count for an approximate mean. |
+| `rapid_ingestor_component_<component-id>_backpressure_nanoseconds_total` | counter | ClickHouse sinks | Accumulated wall-clock time spent waiting for sink capacity. |
 
 `<component-id>` is the exact JSON key used for that `sources`/`transforms`/
 `sinks` entry (e.g. `otel_in`, `status_router`, `clickhouse_errors`).
@@ -73,7 +92,7 @@ Notes on filtering and cardinality:
   components or, for example, `["clickhouse_fluent_ok_tls"]` to register
   metrics only for that named sink.
 - `collection_interval` and `shard_label` are parsed and validated today but
-  are not yet wired into the counters above: both counters update live as
+  are not yet wired into the counters above: counters update live as
   records flow (not on a polling interval), and the per-shard label is
   always Seastar's built-in `shard` label regardless of the configured
   `shard_label` value. Treat both fields as reserved for a future release.

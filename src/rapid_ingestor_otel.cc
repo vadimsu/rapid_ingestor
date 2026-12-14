@@ -26,6 +26,7 @@ OtelProtocol::~OtelProtocol(){
 	for (auto& [id, stream] : _streams) {
 		delete stream;
 	}
+
 	if(_session){
 		nghttp2_session_del(_session);
 		_session = nullptr;
@@ -35,6 +36,7 @@ OtelProtocol::~OtelProtocol(){
 seastar::future<RapidIngestorStats> OtelProtocol::onAccepted(seastar::lw_shared_ptr<Connection> connection, Listener* listener){
 	_connection = connection;
 	_listener = listener;
+	if (_metrics) ++_metrics->active_connections;
 	try{
 		init_session();
 		maybe_wake_writer();
@@ -42,8 +44,13 @@ seastar::future<RapidIngestorStats> OtelProtocol::onAccepted(seastar::lw_shared_
 	}catch(const std::exception& e){
 		fmt::print(stderr, "OTLP connection {} failed: {}\n", _addr, e.what());
 		++_stats.fatalErrors;
+		if (_metrics) ++_metrics->parse_failures;
 	}
 	auto stats = getStats();
+	if (_metrics) {
+		--_metrics->active_connections;
+		++_metrics->disconnects;
+	}
 	co_await _listener->onProtocolDone(this->shared_from_this());
 	co_return stats;
 }
@@ -69,6 +76,10 @@ void OtelProtocol::setSink(ProtocolEngine::RecordSink sink) {
 void OtelProtocol::setBackpressure(IsOverloaded isOverloaded, WaitForCapacity waitForCapacity) {
 	_isOverloaded = std::move(isOverloaded);
 	_waitForCapacity = std::move(waitForCapacity);
+}
+
+void OtelProtocol::setMetrics(ComponentMetricsHandle* metrics) {
+	_metrics = metrics;
 }
 
 StreamCtx* OtelProtocol::create_stream(int32_t stream_id){
@@ -187,6 +198,10 @@ void OtelProtocol::handle_trace_batch(
 	for (const auto& resource_spans : request.resource_spans()) {
 		++_stats.messagesParsed;
 		_stats.bytesProcessed += resource_spans.ByteSizeLong();
+		if (_metrics) {
+			++_metrics->messages_received;
+			_metrics->bytes_received += resource_spans.ByteSizeLong();
+		}
 		emit_json_record("otel.trace", resource_spans);
 	}
 }
@@ -196,6 +211,10 @@ void OtelProtocol::handle_metrics_batch(
 	for (const auto& resource_metrics : request.resource_metrics()) {
 		++_stats.messagesParsed;
 		_stats.bytesProcessed += resource_metrics.ByteSizeLong();
+		if (_metrics) {
+			++_metrics->messages_received;
+			_metrics->bytes_received += resource_metrics.ByteSizeLong();
+		}
 		emit_json_record("otel.metrics", resource_metrics);
 	}
 }
@@ -205,6 +224,10 @@ void OtelProtocol::handle_logs_batch(
 	for (const auto& resource_logs : request.resource_logs()) {
 		++_stats.messagesParsed;
 		_stats.bytesProcessed += resource_logs.ByteSizeLong();
+		if (_metrics) {
+			++_metrics->messages_received;
+			_metrics->bytes_received += resource_logs.ByteSizeLong();
+		}
 		emit_json_record("otel.logs", resource_logs);
 	}
 }

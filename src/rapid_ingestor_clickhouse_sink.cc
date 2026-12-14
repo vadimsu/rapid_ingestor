@@ -2,12 +2,17 @@
 #include "rapid_ingestor_clickhouse_sink.hh"
 #include <span>
 #include <charconv>
+#include "rapid_ingestor_pipeline.hh"
 #include <seastar/core/sleep.hh>
 #include <seastar/core/smp.hh>
 #include <seastar/core/with_timeout.hh>
 #include <seastar/util/defer.hh>
 
 namespace RapidIngestor {
+
+void ClickHouseSink::setMetrics(ComponentMetricsHandle* metrics) {
+	_metrics = metrics;
+}
 
 namespace {
 
@@ -339,7 +344,9 @@ seastar::future<> ClickHouseSink::start() {
 			ClickHouseNative::ClickHouseNativeConnection::connect(
 				_host, _port, _dbname, _username, _password, _tls, _tlsCa, _tlsCert,
 				_tlsKey, _tlsServerName));
+		if (_metrics) _metrics->connection_state = 1;
 	} catch (const std::exception& e) {
+		if (_metrics) _metrics->connection_state = 0;
 		fmt::print(stderr, "ClickHouse sink: initial connection failed: {}; "
 			"buffering until reconnect\n", e.what());
 		scheduleReconnect();
@@ -473,6 +480,7 @@ seastar::future<> ClickHouseSink::reconnect() {
 			ClickHouseNative::ClickHouseNativeConnection::connect(
 				_host, _port, _dbname, _username, _password, _tls, _tlsCa, _tlsCert,
 				_tlsKey, _tlsServerName));
+		if (_metrics) _metrics->connection_state = 1;
 		if (_mode == SinkMode::DynamicType) {
 			co_await _conn->executeQuery(
 				"SET allow_experimental_variant_type = 1, "
@@ -488,6 +496,10 @@ seastar::future<> ClickHouseSink::reconnect() {
 		connection_error = std::current_exception();
 	}
 	if (connection_error) {
+		if (_metrics) {
+			_metrics->connection_state = 0;
+			++_metrics->retries;
+		}
 		try {
 			std::rethrow_exception(connection_error);
 		} catch (const std::exception& e) {
@@ -568,20 +580,32 @@ void ClickHouseSink::add(std::string_view tag, const StackLogFrame& frame) {
 	_scratchBuffer = {};
 	_pendingRows++;
 	_pendingBytes += size;
+	if (_metrics) {
+		_metrics->pending_rows = _pendingRows + _bufferedBatchRows + _inFlightRows;
+		_metrics->backpressure_state = isOverloaded() ? 1 : 0;
+	}
 	if (_pendingBytes >= _maxBatchBytes) {
 		triggerFlush();
 	}
 }
 
 bool ClickHouseSink::isOverloaded() const {
-	return _pendingBytes + _bufferedBatches.bytes() >= _backpressurePauseBytes;
+	auto overloaded = _pendingBytes + _bufferedBatches.bytes() >= _backpressurePauseBytes;
+	if (_metrics) _metrics->backpressure_state = overloaded ? 1 : 0;
+	return overloaded;
 }
 
 seastar::future<> ClickHouseSink::waitForCapacity() {
 	triggerFlush();
+	auto wait_started = std::chrono::steady_clock::now();
 	co_await _capacityAvailable.wait([this] {
 		return _pendingBytes + _bufferedBatches.bytes() < _backpressureResumeBytes;
 	});
+	if (_metrics) {
+		_metrics->backpressure_ns += std::chrono::duration_cast<
+			std::chrono::nanoseconds>(
+				std::chrono::steady_clock::now() - wait_started).count();
+	}
 }
 
 // Multi-column mode: writes exactly one value for every configured
@@ -633,6 +657,10 @@ void ClickHouseSink::addColumns(const StackLogFrame& frame) {
 	}
 	_pendingRows++;
 	_pendingBytes += bytes_added;
+	if (_metrics) {
+		_metrics->pending_rows = _pendingRows + _bufferedBatchRows + _inFlightRows;
+		_metrics->backpressure_state = isOverloaded() ? 1 : 0;
+	}
 	if (_pendingBytes >= _maxBatchBytes) {
 		triggerFlush();
 	}
@@ -772,10 +800,15 @@ seastar::future<> ClickHouseSink::flush() {
 	_capacityAvailable.broadcast();
 	auto rows = batch.rows;
 	_inFlightRows = rows;
+	if (_metrics) {
+		++_metrics->flushes;
+		_metrics->pending_rows = _pendingRows + _bufferedBatchRows + _inFlightRows;
+	}
 	fmt::print(stderr, "ClickHouse sink: flushing {} rows ({})\n",
 		rows, retrying ? "buffered" : "pending");
 	bool inserted = false;
 	std::exception_ptr insert_error;
+	auto insert_started = std::chrono::steady_clock::now();
 	try {
 		if (_insertTimeout.count() > 0) {
 			co_await seastar::with_timeout(
@@ -789,7 +822,17 @@ seastar::future<> ClickHouseSink::flush() {
 		insert_error = std::current_exception();
 	}
 	_inFlightRows = 0;
+	if (_metrics) {
+		_metrics->insert_latency_ns += std::chrono::duration_cast<
+			std::chrono::nanoseconds>(
+				std::chrono::steady_clock::now() - insert_started).count();
+	}
 	if (insert_error) {
+		if (_metrics) {
+			++_metrics->flush_failures;
+			++_metrics->retries;
+			_metrics->connection_state = 0;
+		}
 		try {
 			std::rethrow_exception(insert_error);
 		} catch (const std::exception& e) {
@@ -811,6 +854,10 @@ seastar::future<> ClickHouseSink::flush() {
 	if (inserted) {
 		fmt::print(stderr, "ClickHouse sink: inserted {} rows\n", rows);
 		_rowsInserted += rows;
+		if (_metrics) {
+			_metrics->rows_inserted += rows;
+			_metrics->connection_state = 1;
+		}
 		if (!retrying) _pendingBytes = 0;
 		else {
 			try {

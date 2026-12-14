@@ -18,12 +18,33 @@ class PipelineExecutionPlan;
 class PipelineOutputPort;
 class PluginContext;
 
-class ComponentMetricsRegistry {
-public:
-	struct MetricsHandle {
+struct ComponentMetricsHandle {
 		uint64_t dispatched = 0;
 		uint64_t sink_records = 0;
-	};
+		uint64_t records_received = 0;
+		uint64_t messages_received = 0;
+		uint64_t bytes_received = 0;
+		uint64_t parse_failures = 0;
+		uint64_t disconnects = 0;
+		uint64_t unparsed_bytes = 0;
+		int64_t active_connections = 0;
+		uint64_t records_matched = 0;
+		uint64_t records_dropped = 0;
+		uint64_t records_emitted = 0;
+		uint64_t rows_inserted = 0;
+		uint64_t flushes = 0;
+		uint64_t flush_failures = 0;
+		uint64_t retries = 0;
+		uint64_t insert_latency_ns = 0;
+		uint64_t backpressure_ns = 0;
+		uint64_t pending_rows = 0;
+		int64_t connection_state = 0;
+		int64_t backpressure_state = 0;
+};
+
+class ComponentMetricsRegistry {
+public:
+	using MetricsHandle = ComponentMetricsHandle;
 
 	ComponentMetricsRegistry() = default;
 	explicit ComponentMetricsRegistry(const InternalMetricsSource* source) {
@@ -139,6 +160,7 @@ public:
 		using RowsFn = uint64_t (*)(const void*);
 		using BufferedRowsFn = uint64_t (*)(const void*);
 		using StopFn = seastar::future<> (*)(void*);
+		using SetMetricsFn = void (*)(void*, ComponentMetricsHandle*);
 		StartFn start = nullptr;
 		OverloadedFn overloaded = nullptr;
 		WaitFn waitForCapacity = nullptr;
@@ -147,6 +169,7 @@ public:
 		PluginBindFn bindOutputs = nullptr;
 		BufferedRowsFn bufferedRows = nullptr;
 		StopFn stop = nullptr;
+		SetMetricsFn setMetrics = nullptr;
 	};
 	using FactoryFn = Instance (*)(const PipelineComponent&, const Sink*);
 	using PluginFactoryFn = Instance (*)(const nlohmann::json&);
@@ -277,6 +300,7 @@ public:
 		auto& current = _nodes[node];
 		if (current.metrics) {
 			++current.metrics->dispatched;
+			++current.metrics->records_received;
 			if (current.metric_sink) {
 				++current.metrics->sink_records;
 			}
@@ -297,11 +321,13 @@ public:
 		const StackLogFrame& frame) {
 		auto& node = _nodes[source];
 		for (auto edge_index : node.untagged_outputs) {
+			if (node.metrics) ++node.metrics->records_emitted;
 			dispatch(node.outputs[edge_index].target, tag, frame);
 		}
 		auto tagged = node.outputs_by_tag.find(tag);
 		if (tagged != node.outputs_by_tag.end()) {
 			for (auto edge_index : tagged->second) {
+				if (node.metrics) ++node.metrics->records_emitted;
 				dispatch(node.outputs[edge_index].target, tag, frame);
 			}
 		}
@@ -317,6 +343,9 @@ public:
 		std::unordered_map<std::string, PipelineOutputPort> outputs);
 	const PluginContext& context(size_t node) const {
 		return _nodes[node].plugin_context;
+	}
+	ComponentMetricsRegistry::MetricsHandle* metrics(size_t node) {
+		return _nodes[node].metrics;
 	}
 private:
 	std::vector<Node> _nodes;

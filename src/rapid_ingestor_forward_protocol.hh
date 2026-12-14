@@ -24,6 +24,7 @@ public:
 	void setSink(ProtocolEngine::RecordSink sink);
 
 	void setBackpressure(IsOverloaded isOverloaded, WaitForCapacity waitForCapacity);
+	void setMetrics(ComponentMetricsHandle* metrics) override;
 
 private:
 	seastar::socket_address _addr;
@@ -31,6 +32,7 @@ private:
 	Listener* _listener;
 	bool _fatal_error;
 	RapidIngestorStats _stats;
+	ComponentMetricsHandle* _metrics = nullptr;
 	ProtocolEngine _protocolEngine;
 	IsOverloaded _isOverloaded;
 	WaitForCapacity _waitForCapacity;

@@ -31,6 +31,7 @@ class OtelProtocol : public IProtocol {
 		using IsOverloaded = std::function<bool()>;
 		using WaitForCapacity = std::function<seastar::future<>()>;
 		void setBackpressure(IsOverloaded isOverloaded, WaitForCapacity waitForCapacity);
+		void setMetrics(ComponentMetricsHandle* metrics) override;
 		StreamCtx* create_stream(int32_t stream_id);
 		void dispatch_otlp_request(StreamCtx*);
 		void destroy_stream(int32_t stream_id);
@@ -60,6 +61,7 @@ class OtelProtocol : public IProtocol {
 		nghttp2_session* _session;
 		Listener* _listener;
 		RapidIngestorStats _stats;
+		ComponentMetricsHandle* _metrics = nullptr;
 		bool _fatal_error = false;
 		IsOverloaded _isOverloaded;
 		WaitForCapacity _waitForCapacity;

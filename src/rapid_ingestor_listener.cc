@@ -35,6 +35,7 @@ seastar::future<> Listener::listen(seastar::sstring ip, uint16_t port,
 	size_t rate_limit_bytes_per_second, size_t rate_limit_burst_bytes,
 	const InternalMetricsSource* metrics_source,
 	ComponentMetricsRegistry* component_metrics) {
+	const auto metrics_source_id = source_id;
 	try {
 		const auto source_identity = spillSourceIdentity(source_id, protocol_type, port);
 		for (auto& sink : sinks) {
@@ -57,6 +58,8 @@ seastar::future<> Listener::listen(seastar::sstring ip, uint16_t port,
 			ip, port, protocol_type);
 		throw;
 	}
+	auto* source_metrics = component_metrics
+		? component_metrics->handle(metrics_source_id) : nullptr;
 	try {
 		co_await _router->start();
 	} catch (const std::exception& e) {
@@ -104,9 +107,9 @@ seastar::future<> Listener::listen(seastar::sstring ip, uint16_t port,
 	}
 	co_await seastar::do_until([this] {
 		return false;
-	}, [this, protocol_type, secure, max_input_bytes] {
+	}, [this, protocol_type, secure, max_input_bytes, source_metrics] {
 		return _afHelper->accept().then(
-			[this, protocol_type, secure, max_input_bytes] (auto ar) mutable {
+			[this, protocol_type, secure, max_input_bytes, source_metrics] (auto ar) mutable {
 				seastar::connected_socket fd = std::move(ar.connection);
 				seastar::socket_address addr = std::move(ar.remote_address);
 				if (!_admission->try_acquire()) {
@@ -120,6 +123,7 @@ seastar::future<> Listener::listen(seastar::sstring ip, uint16_t port,
 				} else if (protocol_type == "otel") {
 					protocol = seastar::make_shared<OtelProtocol>(addr);
 				}
+				protocol->setMetrics(source_metrics);
 				fmt::print("Protocol type {}\n", protocol_type);
 				auto conn = seastar::make_lw_shared<Connection>(
 					std::move(fd), addr, protocol_type == "otel", secure,

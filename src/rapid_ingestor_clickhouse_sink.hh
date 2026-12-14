@@ -47,6 +47,8 @@
 
 namespace RapidIngestor {
 
+struct ComponentMetricsHandle;
+
 enum class SinkMode { RawText, TagMap, DynamicType, NativeJson };
 
 // Controls how a record (single-column mode) or a field value coerced into a
@@ -93,6 +95,7 @@ public:
 
 	uint64_t getRowsInserted() const;
 	uint64_t getBufferedRows() const;
+	void setMetrics(ComponentMetricsHandle* metrics);
 
 	// Synchronous: encodes the record into this shard's pending batch and
 	// returns immediately. `frame`'s string_views must not be retained past
@@ -158,6 +161,7 @@ private:
 	bool _reconnectInProgress = false;
 	PersistentSpillQueue _bufferedBatches;
 	uint64_t _bufferedBatchRows = 0;
+	ComponentMetricsHandle* _metrics = nullptr;
 };
 
 } // namespace RapidIngestor

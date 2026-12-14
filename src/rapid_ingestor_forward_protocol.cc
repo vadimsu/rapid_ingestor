@@ -13,6 +13,7 @@ ForwardProtocol::~ForwardProtocol(){
 seastar::future<RapidIngestorStats> ForwardProtocol::onAccepted(seastar::lw_shared_ptr<Connection> connection, Listener* listener){
 	_connection = connection;
 	_listener = listener;
+	if (_metrics) ++_metrics->active_connections;
 
 	return seastar::do_until([this] {
 			return !_connection->isAlive() || _fatal_error;
@@ -22,12 +23,15 @@ seastar::future<RapidIngestorStats> ForwardProtocol::onAccepted(seastar::lw_shar
 				return _connection->receive().then([this] (seastar::temporary_buffer<char> tb){
 //						fmt::print("[DEBUG] {} received buffer size={}\n",_addr, tb.size());
 					_stats.bytesProcessed += tb.size();
+					if (_metrics) _metrics->bytes_received += tb.size();
 					_protocolEngine.append(std::move(tb));
 					process_accumulated_bytes();
 					// Keep the live count visible via getStats() while the
 					// connection is open, not just once it closes.
 					_stats.messagesParsed = _protocolEngine.getElementCount();
+					if (_metrics) _metrics->messages_received = _stats.messagesParsed;
 					_stats.unparsedBufferSize = _protocolEngine.getUnparsedBufferSize();
+					if (_metrics) _metrics->unparsed_bytes = _stats.unparsedBufferSize;
 				});
 			};
 			if (_isOverloaded && _isOverloaded()) {
@@ -36,7 +40,13 @@ seastar::future<RapidIngestorStats> ForwardProtocol::onAccepted(seastar::lw_shar
 			return do_receive();
 		}).then([this]{
 			_stats.messagesParsed = _protocolEngine.getElementCount();
+			if (_metrics) _metrics->messages_received = _stats.messagesParsed;
 			_stats.unparsedBufferSize = _protocolEngine.getUnparsedBufferSize();
+			if (_metrics) {
+				_metrics->unparsed_bytes = _stats.unparsedBufferSize;
+				--_metrics->active_connections;
+				++_metrics->disconnects;
+			}
 			auto stats = _stats;
 			auto protocol = shared_from_this();
 			return _listener->onProtocolDone(std::move(protocol)).then(
@@ -58,6 +68,7 @@ void ForwardProtocol::process_accumulated_bytes() {
 			fmt::print("fatal parsing/format error on {}, closing connection\n", _addr);
 			_fatal_error = true;
 			_stats.fatalErrors++;
+			if (_metrics) ++_metrics->parse_failures;
 			break;
 		}
 		if (ret == 1) {
@@ -97,6 +108,10 @@ void ForwardProtocol::setSink(ProtocolEngine::RecordSink sink){
 void ForwardProtocol::setBackpressure(IsOverloaded isOverloaded, WaitForCapacity waitForCapacity){
 	_isOverloaded = isOverloaded;
        _waitForCapacity = waitForCapacity;
+}
+
+void ForwardProtocol::setMetrics(ComponentMetricsHandle* metrics) {
+	_metrics = metrics;
 }
 
 }

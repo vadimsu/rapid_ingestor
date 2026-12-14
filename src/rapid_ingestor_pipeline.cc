@@ -61,7 +61,45 @@ void ComponentMetricsRegistry::registerComponent(std::string_view component) {
 		seastar::metrics::make_counter("dispatched_total",
 			[value = value.get()] { return value->counters.dispatched; }),
 		seastar::metrics::make_counter("sink_records_total",
-			[value = value.get()] { return value->counters.sink_records; })
+			[value = value.get()] { return value->counters.sink_records; }),
+		seastar::metrics::make_counter("records_received_total",
+			[value = value.get()] { return value->counters.records_received; }),
+		seastar::metrics::make_counter("messages_received_total",
+			[value = value.get()] { return value->counters.messages_received; }),
+		seastar::metrics::make_counter("bytes_received_total",
+			[value = value.get()] { return value->counters.bytes_received; }),
+		seastar::metrics::make_counter("parse_failures_total",
+			[value = value.get()] { return value->counters.parse_failures; }),
+		seastar::metrics::make_gauge("active_connections",
+			[value = value.get()] { return value->counters.active_connections; }),
+		seastar::metrics::make_counter("disconnects_total",
+			[value = value.get()] { return value->counters.disconnects; }),
+		seastar::metrics::make_gauge("unparsed_bytes",
+			[value = value.get()] { return value->counters.unparsed_bytes; }),
+		seastar::metrics::make_counter("records_matched_total",
+			[value = value.get()] { return value->counters.records_matched; }),
+		seastar::metrics::make_counter("records_dropped_total",
+			[value = value.get()] { return value->counters.records_dropped; }),
+		seastar::metrics::make_counter("records_emitted_total",
+			[value = value.get()] { return value->counters.records_emitted; }),
+		seastar::metrics::make_counter("rows_inserted_total",
+			[value = value.get()] { return value->counters.rows_inserted; }),
+		seastar::metrics::make_gauge("rows_pending",
+			[value = value.get()] { return value->counters.pending_rows; }),
+		seastar::metrics::make_counter("flush_total",
+			[value = value.get()] { return value->counters.flushes; }),
+		seastar::metrics::make_counter("flush_failures_total",
+			[value = value.get()] { return value->counters.flush_failures; }),
+		seastar::metrics::make_counter("retry_total",
+			[value = value.get()] { return value->counters.retries; }),
+		seastar::metrics::make_counter("insert_latency_nanoseconds_total",
+			[value = value.get()] { return value->counters.insert_latency_ns; }),
+		seastar::metrics::make_counter("backpressure_nanoseconds_total",
+			[value = value.get()] { return value->counters.backpressure_ns; }),
+		seastar::metrics::make_gauge("connection_state",
+			[value = value.get()] { return value->counters.connection_state; }),
+		seastar::metrics::make_gauge("backpressure_state",
+			[value = value.get()] { return value->counters.backpressure_state; })
 	});
 	_entries.emplace(component, std::move(value));
 }
@@ -218,17 +256,26 @@ void filter_pipeline_record(PipelineExecutionPlan& plan, size_t node,
 	void* raw_state, std::string_view tag, const StackLogFrame& frame) {
 	auto* state = static_cast<const PipelineStringFilter*>(raw_state);
 	if (state->matches(frame)) {
+		if (auto* metrics = plan.metrics(node)) ++metrics->records_matched;
 		plan.emit(node, tag, frame);
+	} else if (auto* metrics = plan.metrics(node)) {
+		++metrics->records_dropped;
 	}
 }
 
 void route_pipeline_record(PipelineExecutionPlan& plan, size_t node,
 	void* raw_state, std::string_view, const StackLogFrame& frame) {
 	auto* route = static_cast<const PipelineRoute*>(raw_state);
+	bool matched = false;
 	for (const auto& rule : route->rules) {
 		if (route->matches(rule, frame)) {
+			if (auto* metrics = plan.metrics(node)) ++metrics->records_matched;
 			plan.emit(node, rule.tag, frame);
+			matched = true;
 		}
+	}
+	if (!matched) {
+		if (auto* metrics = plan.metrics(node)) ++metrics->records_dropped;
 	}
 }
 
@@ -243,6 +290,10 @@ seastar::future<> clickhouse_start(void* state) {
 
 seastar::future<> clickhouse_stop(void* state) {
 	return static_cast<ClickHouseSink*>(state)->stop();
+}
+
+void clickhouse_set_metrics(void* state, ComponentMetricsHandle* metrics) {
+	static_cast<ClickHouseSink*>(state)->setMetrics(metrics);
 }
 
 bool clickhouse_overloaded(const void* state) {
@@ -278,7 +329,7 @@ PipelineComponentRegistry::Instance clickhouse_factory(
 	return {&sink_pipeline_record, owner->sink.get(), std::move(lifetime),
 		&clickhouse_start, &clickhouse_overloaded, &clickhouse_wait,
 		&clickhouse_rows, nullptr, nullptr, &clickhouse_buffered_rows,
-		&clickhouse_stop};
+		&clickhouse_stop, &clickhouse_set_metrics};
 }
 
 PipelineComponentRegistry::Instance filter_factory(
@@ -434,6 +485,10 @@ PipelineRouter::PipelineRouter(std::vector<Sink> sinks, PipelineGraph graph,
 				_instances.back().pluginProcess,
 				_metrics_registry->handle(component.id),
 				component.is_sink));
+		if (_instances.back().setMetrics) {
+			_instances.back().setMetrics(_instances.back().state,
+				_metrics_registry->handle(component.id));
+		}
 	}
 
 	for (const auto& component : _components) {
