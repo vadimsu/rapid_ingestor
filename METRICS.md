@@ -60,11 +60,12 @@ rapid_ingestor_component_<component-id>_dispatched_total{shard="0"} 42
 | `rapid_ingestor_component_<component-id>_active_connections` | gauge | sources | Current accepted connections. |
 | `rapid_ingestor_component_<component-id>_disconnects_total` | counter | sources | Connections that completed or disconnected. |
 | `rapid_ingestor_component_<component-id>_unparsed_bytes` | gauge | sources | Bytes currently retained by the parser while waiting for a complete message. |
-| `rapid_ingestor_component_<component-id>_records_received_total` | counter | every included component | Records entering the component. |
+| `rapid_ingestor_component_<component-id>_records_received_total` | counter | transforms and routes | Records entering the transform or route. |
 | `rapid_ingestor_component_<component-id>_records_matched_total` | counter | filters and routes | Records matching a filter predicate or route branch. |
 | `rapid_ingestor_component_<component-id>_records_dropped_total` | counter | filters and routes | Records rejected by a filter or by all route branches. |
 | `rapid_ingestor_component_<component-id>_records_emitted_total` | counter | every included component | Records emitted along downstream edges. |
 | `rapid_ingestor_component_<component-id>_rows_inserted_total` | counter | ClickHouse sinks | Rows acknowledged by ClickHouse. |
+| `rapid_ingestor_component_<component-id>_rows_accepted_total` | counter | ClickHouse sinks | Rows accepted by the sink into its pending buffer. |
 | `rapid_ingestor_component_<component-id>_rows_pending` | gauge | ClickHouse sinks | Rows in pending, buffered, or in-flight batches. |
 | `rapid_ingestor_component_<component-id>_flush_total` | counter | ClickHouse sinks | Flush attempts. |
 | `rapid_ingestor_component_<component-id>_flush_failures_total` | counter | ClickHouse sinks | Flushes whose insert failed. |
@@ -98,6 +99,10 @@ Notes on filtering and cardinality:
   `shard_label` value. Treat both fields as reserved for a future release.
 - Component counters are shared across input listeners on each shard, so a
   component reached by multiple sources reports their combined record counts.
+- Category-specific metrics are registered only for the matching component:
+  source metrics are emitted for source IDs, transform metrics for transforms
+  and routes, and sink metrics for sink IDs. The generic `dispatched_total`
+  and `sink_records_total` counters remain available for compatibility.
 
 ## Framework (Seastar) metrics
 

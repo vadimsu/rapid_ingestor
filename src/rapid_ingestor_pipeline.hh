@@ -40,6 +40,8 @@ struct ComponentMetricsHandle {
 		uint64_t pending_rows = 0;
 		int64_t connection_state = 0;
 		int64_t backpressure_state = 0;
+		bool is_source = false;
+		bool is_sink = false;
 };
 
 class ComponentMetricsRegistry {
@@ -51,7 +53,8 @@ public:
 		configure(source);
 	}
 	void configure(const InternalMetricsSource* source);
-	void registerComponent(std::string_view component);
+	void registerComponent(std::string_view component, bool is_source,
+		bool is_sink);
 	MetricsHandle* handle(std::string_view component);
 
 private:
@@ -300,7 +303,9 @@ public:
 		auto& current = _nodes[node];
 		if (current.metrics) {
 			++current.metrics->dispatched;
-			++current.metrics->records_received;
+			if (!current.metrics->is_source && !current.metrics->is_sink) {
+				++current.metrics->records_received;
+			}
 			if (current.metric_sink) {
 				++current.metrics->sink_records;
 			}

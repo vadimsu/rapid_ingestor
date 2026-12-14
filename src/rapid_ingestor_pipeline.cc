@@ -50,57 +50,66 @@ bool ComponentMetricsRegistry::enabled(std::string_view component) const {
 	return included && !excluded;
 }
 
-void ComponentMetricsRegistry::registerComponent(std::string_view component) {
+void ComponentMetricsRegistry::registerComponent(std::string_view component,
+	bool is_source, bool is_sink) {
 	if (component.empty() || !enabled(component) ||
 		_entries.find(std::string(component)) != _entries.end()) {
 		return;
 	}
 	auto value = std::make_unique<Entry>();
+	value->counters.is_source = is_source;
+	value->counters.is_sink = is_sink;
 	auto group = seastar::sstring("component_") + seastar::sstring(component);
-	value->metrics.add_group(group, {
-		seastar::metrics::make_counter("dispatched_total",
-			[value = value.get()] { return value->counters.dispatched; }),
-		seastar::metrics::make_counter("sink_records_total",
-			[value = value.get()] { return value->counters.sink_records; }),
-		seastar::metrics::make_counter("records_received_total",
-			[value = value.get()] { return value->counters.records_received; }),
-		seastar::metrics::make_counter("messages_received_total",
-			[value = value.get()] { return value->counters.messages_received; }),
-		seastar::metrics::make_counter("bytes_received_total",
-			[value = value.get()] { return value->counters.bytes_received; }),
-		seastar::metrics::make_counter("parse_failures_total",
-			[value = value.get()] { return value->counters.parse_failures; }),
-		seastar::metrics::make_gauge("active_connections",
-			[value = value.get()] { return value->counters.active_connections; }),
-		seastar::metrics::make_counter("disconnects_total",
-			[value = value.get()] { return value->counters.disconnects; }),
-		seastar::metrics::make_gauge("unparsed_bytes",
-			[value = value.get()] { return value->counters.unparsed_bytes; }),
-		seastar::metrics::make_counter("records_matched_total",
-			[value = value.get()] { return value->counters.records_matched; }),
-		seastar::metrics::make_counter("records_dropped_total",
-			[value = value.get()] { return value->counters.records_dropped; }),
-		seastar::metrics::make_counter("records_emitted_total",
-			[value = value.get()] { return value->counters.records_emitted; }),
-		seastar::metrics::make_counter("rows_inserted_total",
-			[value = value.get()] { return value->counters.rows_inserted; }),
-		seastar::metrics::make_gauge("rows_pending",
-			[value = value.get()] { return value->counters.pending_rows; }),
-		seastar::metrics::make_counter("flush_total",
-			[value = value.get()] { return value->counters.flushes; }),
-		seastar::metrics::make_counter("flush_failures_total",
-			[value = value.get()] { return value->counters.flush_failures; }),
-		seastar::metrics::make_counter("retry_total",
-			[value = value.get()] { return value->counters.retries; }),
-		seastar::metrics::make_counter("insert_latency_nanoseconds_total",
-			[value = value.get()] { return value->counters.insert_latency_ns; }),
-		seastar::metrics::make_counter("backpressure_nanoseconds_total",
-			[value = value.get()] { return value->counters.backpressure_ns; }),
-		seastar::metrics::make_gauge("connection_state",
-			[value = value.get()] { return value->counters.connection_state; }),
-		seastar::metrics::make_gauge("backpressure_state",
-			[value = value.get()] { return value->counters.backpressure_state; })
-	});
+	std::vector<seastar::metrics::metric_definition> definitions;
+	definitions.push_back(seastar::metrics::make_counter("dispatched_total",
+		[value = value.get()] { return value->counters.dispatched; }));
+	definitions.push_back(seastar::metrics::make_counter("sink_records_total",
+		[value = value.get()] { return value->counters.sink_records; }));
+	if (is_source) {
+		definitions.push_back(seastar::metrics::make_counter("messages_received_total",
+			[value = value.get()] { return value->counters.messages_received; }));
+		definitions.push_back(seastar::metrics::make_counter("bytes_received_total",
+			[value = value.get()] { return value->counters.bytes_received; }));
+		definitions.push_back(seastar::metrics::make_counter("parse_failures_total",
+			[value = value.get()] { return value->counters.parse_failures; }));
+		definitions.push_back(seastar::metrics::make_gauge("active_connections",
+			[value = value.get()] { return value->counters.active_connections; }));
+		definitions.push_back(seastar::metrics::make_counter("disconnects_total",
+			[value = value.get()] { return value->counters.disconnects; }));
+		definitions.push_back(seastar::metrics::make_gauge("unparsed_bytes",
+			[value = value.get()] { return value->counters.unparsed_bytes; }));
+	} else if (is_sink) {
+		definitions.push_back(seastar::metrics::make_counter("rows_accepted_total",
+			[value = value.get()] { return value->counters.sink_records; }));
+		definitions.push_back(seastar::metrics::make_counter("rows_inserted_total",
+			[value = value.get()] { return value->counters.rows_inserted; }));
+		definitions.push_back(seastar::metrics::make_gauge("rows_pending",
+			[value = value.get()] { return value->counters.pending_rows; }));
+		definitions.push_back(seastar::metrics::make_counter("flush_total",
+			[value = value.get()] { return value->counters.flushes; }));
+		definitions.push_back(seastar::metrics::make_counter("flush_failures_total",
+			[value = value.get()] { return value->counters.flush_failures; }));
+		definitions.push_back(seastar::metrics::make_counter("retry_total",
+			[value = value.get()] { return value->counters.retries; }));
+		definitions.push_back(seastar::metrics::make_counter("insert_latency_nanoseconds_total",
+			[value = value.get()] { return value->counters.insert_latency_ns; }));
+		definitions.push_back(seastar::metrics::make_counter("backpressure_nanoseconds_total",
+			[value = value.get()] { return value->counters.backpressure_ns; }));
+		definitions.push_back(seastar::metrics::make_gauge("connection_state",
+			[value = value.get()] { return value->counters.connection_state; }));
+		definitions.push_back(seastar::metrics::make_gauge("backpressure_state",
+			[value = value.get()] { return value->counters.backpressure_state; }));
+	} else {
+		definitions.push_back(seastar::metrics::make_counter("records_received_total",
+			[value = value.get()] { return value->counters.records_received; }));
+		definitions.push_back(seastar::metrics::make_counter("records_matched_total",
+			[value = value.get()] { return value->counters.records_matched; }));
+		definitions.push_back(seastar::metrics::make_counter("records_dropped_total",
+			[value = value.get()] { return value->counters.records_dropped; }));
+		definitions.push_back(seastar::metrics::make_counter("records_emitted_total",
+			[value = value.get()] { return value->counters.records_emitted; }));
+	}
+	value->metrics.add_group(group, std::move(definitions));
 	_entries.emplace(component, std::move(value));
 }
 
@@ -394,7 +403,8 @@ PipelineRouter::PipelineRouter(std::vector<Sink> sinks, PipelineGraph graph,
 	  _metrics(metrics_source),
 	  _metrics_registry(shared_metrics ? shared_metrics : &_metrics), _plan() {
 	for (const auto& component : _components) {
-		_metrics_registry->registerComponent(component.id);
+		_metrics_registry->registerComponent(component.id,
+			component.id == _source_id, component.is_sink);
 	}
 	PipelinePortRegistry effective_ports = ports;
 	for (const auto& component : _components) {
