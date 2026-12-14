@@ -1,0 +1,53 @@
+{
+  "_comment": "Same Forward source fanned out to four ClickHouse sinks, one per single-column serialization 'mode', so the four server-side projections can be compared side by side.",
+  "sources": {
+    "forward_in": {
+      "type": "fluent_forward",
+      "tcp": { "address": "127.0.0.1:24224" }
+    }
+  },
+  "sinks": {
+    "raw_text": {
+      "_comment": "Flat key=value text (nested maps as {k=v;k2=v2}); no materialized projection.",
+      "type": "clickhouse",
+      "inputs": ["forward_in"],
+      "database_table": "events_raw_text",
+      "host": "127.0.0.1",
+      "port": 9000,
+      "mode": "raw_text",
+      "target_column": "log_line",
+      "encoding": "text"
+    },
+    "tag_map": {
+      "_comment": "JSON text column plus a server-side Map(String, String) MATERIALIZED projection.",
+      "type": "clickhouse",
+      "inputs": ["forward_in"],
+      "database_table": "events_tag_map",
+      "host": "127.0.0.1",
+      "port": 9000,
+      "mode": "tag_map",
+      "target_column": "doc",
+      "encoding": "json"
+    },
+    "dynamic": {
+      "_comment": "JSON text column plus a Map(String, Variant(...)) MATERIALIZED projection (ClickHouse 24.8+, allow_experimental_variant_type).",
+      "type": "clickhouse",
+      "inputs": ["forward_in"],
+      "database_table": "events_dynamic",
+      "host": "127.0.0.1",
+      "port": 9000,
+      "mode": "dynamic",
+      "target_column": "doc"
+    },
+    "json": {
+      "_comment": "JSON text column plus a native JSON MATERIALIZED projection (ClickHouse 24.8+, allow_experimental_json_type).",
+      "type": "clickhouse",
+      "inputs": ["forward_in"],
+      "database_table": "events_json",
+      "host": "127.0.0.1",
+      "port": 9000,
+      "mode": "json",
+      "target_column": "doc"
+    }
+  }
+}

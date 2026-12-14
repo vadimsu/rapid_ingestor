@@ -1,0 +1,39 @@
+{
+  "_comment": "OpenTelemetry/gRPC source exposing traces/metrics/logs ports, each routed to its own ClickHouse table.",
+  "sources": {
+    "otel_in": {
+      "type": "opentelemetry",
+      "grpc": { "address": "127.0.0.1:4317" },
+      "max_input_bytes": 0,
+      "max_connections": 1024,
+      "rate_limit_bytes_per_second": 104857600,
+      "rate_limit_burst_bytes": 16777216
+    }
+  },
+  "sinks": {
+    "otel_traces": {
+      "type": "clickhouse",
+      "inputs": ["otel_in.traces"],
+      "database_table": "otel_traces",
+      "host": "127.0.0.1",
+      "port": 9000,
+      "dbname": "default"
+    },
+    "otel_metrics": {
+      "type": "clickhouse",
+      "inputs": ["otel_in.metrics"],
+      "database_table": "otel_metrics",
+      "host": "127.0.0.1",
+      "port": 9000,
+      "dbname": "default"
+    },
+    "otel_logs": {
+      "type": "clickhouse",
+      "inputs": ["otel_in.logs"],
+      "database_table": "otel_logs",
+      "host": "127.0.0.1",
+      "port": 9000,
+      "dbname": "default"
+    }
+  }
+}

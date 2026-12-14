@@ -1,5 +1,65 @@
 # rapid_ingestor
 
+A high-throughput, low-overhead telemetry collector built on
+[Seastar](https://seastar.io/) (share-nothing, thread-per-core, zero-copy
+I/O). It accepts the Fluent Forward protocol and OTLP/gRPC (traces, metrics,
+logs), optionally transforms records through a small compiled pipeline
+(`filter`, `route`), and writes them into ClickHouse over its native TCP
+protocol. See [architecture.md](architecture.md) for the full design
+rationale and internals.
+
+## Documentation
+
+- [architecture.md](architecture.md) - goals, principles, data flow, sharding
+  model, and protocol/sink internals.
+- [config/](config) - full configuration guide (sources, transforms, sinks,
+  TLS, credentials, backpressure, persistent spill queue, internal metrics)
+  and runnable example configuration files.
+- [METRICS.md](METRICS.md) - the full list of supported Prometheus metrics
+  and non-Prometheus diagnostics, and how to enable the metrics endpoint.
+- [benchmarking.md](benchmarking.md) - benchmarking methodology and results
+  against Fluent Bit and Vector.
+
+## Building
+
+Prerequisites (see [install_deps.sh](install_deps.sh) and
+[reinstall_absl.sh](reinstall_absl.sh)): a C++20 compiler toolchain, CMake
+3.20+, Ninja, `libabsl-dev`, Protobuf/Abseil built from source (Protobuf
+35.0, bundled as `protobuf-35.0.zip`), and Seastar's own dependencies. Then:
+
+```sh
+./build.sh      # builds Seastar (release, io_uring) + generates protobuf
+                # bindings + builds the CMake project
+```
+
+or, once Seastar and generated protobuf sources already exist:
+
+```sh
+./rebuild.sh    # re-runs cmake --build for an existing Seastar build
+```
+
+The main CMake targets are `rapid_ingestor` (the collector itself, built to
+`build/bin/rapid_ingestor`), `forward_traffic_gen`, and `otel_traffic_gen`
+(standalone load generators), plus the CTest-registered unit tests (run with
+`ctest` from `build/`).
+
+Run the collector with a configuration file (see [config/](config)):
+
+```sh
+build/bin/rapid_ingestor --config config/examples/01-minimal-forward.json \
+  --cpus 0-7
+```
+
+`--cpus` and other Seastar runtime options (`--overprovisioned`, `--smp`,
+...) are parsed by Seastar's `app_template`; see
+[benchmarking/run_vm.sh](benchmarking/run_vm.sh) and
+[benchmarking/run_bare_metal.sh](benchmarking/run_bare_metal.sh) for example
+launchers.
+
+## Testing
+
+### OTLP integration test
+
 The OTLP traffic generator can be built as the `otel_traffic_gen` CMake
 target (or separately using `otel_traffic_gen/build.sh`). It sends one
 request at a time per connection and reports a failure if the server does
@@ -12,7 +72,7 @@ After building `rapid_ingestor` and `otel_traffic_gen` in `build/`, run
 `python3 tests/otel_integration_test.py` to test traces, metrics, logs,
 connection cleanup, and failure handling without a ClickHouse server.
 
-## End-to-end system test
+### End-to-end system test
 
 The full correctness/liveness system test requires a running ClickHouse
 server, `clickhouse-client`, `openssl`, and both traffic generators. It
@@ -158,125 +218,29 @@ ClickHouse connection settings can be overridden with
 The test runs the collector and traffic generators on CPUs `0-7`, matching
 the production invocation used for comparison.
 
-## Pipeline configuration
+## Configuration
 
-The collector accepts the legacy array configuration and a named,
-Vector-style graph configuration. Named components use `inputs` references;
-source output ports for OTLP are `traces`, `metrics`, and `logs`.
+The collector accepts a legacy flat-array configuration and a named,
+Vector-style graph configuration (`sources` / `transforms` / `sinks` wired
+together with `inputs` references). It supports Fluent Forward and
+OpenTelemetry/gRPC sources, synchronous `filter`/`route` transforms, a
+ClickHouse sink with single-column and multi-column serialization modes,
+TLS/mutual TLS, credential injection, byte-based backpressure/batching, a
+persistent on-disk spill queue, and an opt-in internal metrics +
+Prometheus-exporter pair. Configuration loading validates component IDs,
+references, cycles, and deterministic topological ordering before any
+listener starts.
 
-```json
-{
-  "version": 1,
-  "sources": {
-    "otel_in": {
-      "type": "opentelemetry",
-      "grpc": { "address": "127.0.0.1:4317" },
-      "ports": {
-        "traces": "otel.trace"
-      }
-    }
-  },
-  "transforms": {
-    "keep_errors": {
-      "type": "filter",
-      "inputs": ["otel_in.traces"]
-    }
-  },
-  "sinks": {
-    "clickhouse": {
-      "type": "clickhouse",
-      "inputs": ["keep_errors"],
-      "database_table": "otel"
-    }
-  }
-}
-```
-
-Configuration loading validates component IDs, references, cycles, and
-deterministic topological ordering. Source-port references are resolved by the
-startup component/port registries, so unknown ports fail explicitly when the
-runtime plan is compiled. Runtime routing follows the compiled graph and
-supports sink fan-out. The synchronous `filter` transform is supported for exact equality predicates
-over strings, signed integers, and booleans; other transform types are still
-rejected explicitly until their execution semantics are implemented:
-
-```json
-{
-  "type": "filter",
-  "inputs": ["otel_in.traces"],
-  "condition": { "field": "severity", "equals": "error" }
-}
-```
-
-The synchronous `route` transform supports named equality branches. A
-matching record is emitted on `route.<branch>`; multiple matching branches
-receive the record:
-
-```json
-{
-  "type": "route",
-  "inputs": ["otel_in.traces"],
-  "routes": {
-    "errors": { "field": "severity", "equals": "error" },
-    "normal": { "field": "severity", "equals": "info" }
-  }
-}
-```
+See [config/README.md](config/README.md) for the complete field-by-field
+guide and [config/examples/](config/examples) for runnable example files
+covering each feature.
 
 Runtime routing is built from a dynamically constructed but compiled
-execution plan. Each node stores a preselected process function and opaque
-component state; source and pass-through nodes dispatch through prebuilt
-numeric edges, while ClickHouse nodes call the existing synchronous sink API
-directly. No virtual call, future, per-record heap allocation, or cross-core
-handoff is introduced by this component layer.
-
-Component process functions and typed named output ports are supplied by
-registries at startup. A source may also declare its port mappings in the
-configuration; these are merged into the per-pipeline registry. A port
-registration maps a source component type and port name to its runtime tag.
-
-## Internal metrics (MVP)
-
-The process-level metrics endpoint is enabled by configuring exactly one
-`internal_metrics` source and exactly one `prometheus_exporter` sink:
-
-```json
-{
-  "sources": {
-    "internal": {
-      "type": "internal_metrics",
-      "collection_interval": 15,
-      "include": ["rapid_ingestor_*"],
-      "exclude": [],
-      "shard_label": "shard"
-    }
-  },
-  "sinks": {
-    "prometheus": {
-      "type": "prometheus_exporter",
-      "address": "0.0.0.0",
-      "port": 9090,
-      "path": "/metrics"
-    }
-  }
-}
-```
-
-The configuration parser validates cardinality, interval, port, path, and
-include/exclude values. The endpoint uses Seastar's Prometheus facilities and exports both Seastar
-metrics and per-component pipeline counters (`dispatched_total` and
-`sink_records_total`) at `/metrics`. Include/exclude patterns apply to
-component IDs and support a single `*` wildcard; excluded components do not
-register counters. Seastar currently registers that route at a fixed path; a
-configured non-default `path` is preserved and reported at startup, but the
-scrape URL remains `/metrics`. The exporter control plane is sharded but binds
-one endpoint on shard 0, avoiding one listening socket per shard.
-Tagged edges are compiled into `tag -> edge-index` buckets, while
-untagged edges use a separate direct bucket. Consequently, a record does not
-scan all outgoing edges to find matching ports; adding a new component or
-declared port does not require changing the execution-plan base class.
-
-Component factories own runtime state and expose lifecycle, backpressure, and
-statistics callbacks through opaque instances. The router does not construct
-or manage a concrete sink type; adding another sink requires registering its
-factory and callbacks rather than modifying the execution plan.
+execution plan: each node stores a preselected process function and opaque
+component state, dispatching through prebuilt numeric edges (tagged edges
+indexed into `tag -> edge-index` buckets, untagged edges in a separate
+bucket) instead of scanning every outgoing edge, virtual calls, futures, or
+per-record heap allocation. Component factories own runtime state and expose
+lifecycle, backpressure, and statistics callbacks through opaque instances;
+adding another sink or transform requires registering its factory and
+callbacks rather than modifying the execution plan.

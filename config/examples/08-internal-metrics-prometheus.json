@@ -1,0 +1,32 @@
+{
+  "_comment": "internal_metrics + prometheus_exporter must be configured together: this exposes process and pipeline counters at http://0.0.0.0:9090/metrics.",
+  "sources": {
+    "forward_in": {
+      "type": "fluent_forward",
+      "tcp": { "address": "127.0.0.1:24224" }
+    },
+    "internal": {
+      "_comment_include": "include/exclude match pipeline component ids (the JSON keys below, e.g. 'forward_in'/'clickhouse'), not the final metric name; [] means every component.",
+      "type": "internal_metrics",
+      "collection_interval": 15,
+      "include": [],
+      "exclude": [],
+      "shard_label": "shard"
+    }
+  },
+  "sinks": {
+    "clickhouse": {
+      "type": "clickhouse",
+      "inputs": ["forward_in"],
+      "database_table": "events",
+      "host": "127.0.0.1",
+      "port": 9000
+    },
+    "prometheus": {
+      "type": "prometheus_exporter",
+      "address": "0.0.0.0",
+      "port": 9090,
+      "path": "/metrics"
+    }
+  }
+}

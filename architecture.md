@@ -70,6 +70,12 @@ Memory management:
 
 Configuration:
 
+- See [config/README.md](config/README.md) for the full, field-by-field
+  configuration guide (sources, transforms, sinks, TLS, credential
+  injection, backpressure/batching, the persistent spill queue, and internal
+  metrics) and [config/examples/](config/examples) for runnable example
+  files; see [METRICS.md](METRICS.md) for the list of metrics that enables;
+  the summary below is internals-focused.
 - JSON config file (see benchmarking/config.json) supports both the legacy
   arrays and a named Vector-style DAG. Named `sources`, `transforms`, and
   sinks use `inputs` references; source ports are resolved by the registered

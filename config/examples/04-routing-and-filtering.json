@@ -1,0 +1,51 @@
+{
+  "_comment": "'filter' drops everything but error-severity traces; 'route' fans Forward records out to two tables by 'status'.",
+  "sources": {
+    "otel_in": {
+      "type": "opentelemetry",
+      "grpc": { "address": "127.0.0.1:4317" }
+    },
+    "forward_in": {
+      "type": "fluent_forward",
+      "tcp": { "address": "127.0.0.1:24224" }
+    }
+  },
+  "transforms": {
+    "keep_errors": {
+      "type": "filter",
+      "inputs": ["otel_in.traces"],
+      "condition": { "field": "severity", "equals": "error" }
+    },
+    "status_router": {
+      "type": "route",
+      "inputs": ["forward_in"],
+      "routes": {
+        "errors": { "field": "status", "equals": "error" },
+        "ok": { "field": "status", "equals": "ok" }
+      }
+    }
+  },
+  "sinks": {
+    "otel_errors": {
+      "type": "clickhouse",
+      "inputs": ["keep_errors"],
+      "database_table": "otel_errors",
+      "host": "127.0.0.1",
+      "port": 9000
+    },
+    "forward_ok": {
+      "type": "clickhouse",
+      "inputs": ["status_router.ok"],
+      "database_table": "events_ok",
+      "host": "127.0.0.1",
+      "port": 9000
+    },
+    "forward_errors": {
+      "type": "clickhouse",
+      "inputs": ["status_router.errors"],
+      "database_table": "events_errors",
+      "host": "127.0.0.1",
+      "port": 9000
+    }
+  }
+}
