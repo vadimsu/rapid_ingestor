@@ -1,5 +1,7 @@
 
 #include "rapid_ingestor_clickhouse_sink.hh"
+#include <span>
+#include <charconv>
 #include <seastar/core/sleep.hh>
 #include <seastar/core/smp.hh>
 #include <seastar/core/with_timeout.hh>
