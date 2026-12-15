@@ -25,6 +25,7 @@ cmake -S . -B build \
   -Dprotobuf_BUILD_CONFORMANCE=OFF \
   -Dprotobuf_BUILD_LIBPROTOC=ON \
   -Dprotobuf_BUILD_LIBUPB=ON
+#  -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
 
 cmake --build build --parallel
 ri_run_as_root cmake --install build

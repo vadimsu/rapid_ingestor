@@ -24,8 +24,11 @@ rationale and internals.
 
 Prerequisites (see [install_deps.sh](install_deps.sh) and
 [reinstall_absl.sh](reinstall_absl.sh)): a C++20 compiler toolchain, CMake
-3.20+, Ninja, `libabsl-dev`, Protobuf/Abseil built from source (Protobuf
-35.0, bundled as `protobuf-35.0.zip`), and Seastar's own dependencies. Then:
+3.20+, Ninja, Abseil, Protobuf/Abseil built from source (Protobuf 35.0,
+bundled as `protobuf-35.0.zip`), and Seastar's own dependencies. The
+dependency scripts detect the Linux distribution and use the available
+package manager (`apt-get`, `dnf`/`yum`, `pacman`, `zypper`, or `apk`);
+unsupported distributions fail with an actionable message. Then:
 
 ```sh
 ./build.sh      # builds Seastar (release, io_uring) + generates protobuf
