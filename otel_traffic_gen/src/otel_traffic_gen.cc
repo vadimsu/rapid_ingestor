@@ -1,3 +1,4 @@
+#include <span>
 #include <seastar/core/app-template.hh>
 #include <seastar/core/seastar.hh>
 #include <seastar/core/sleep.hh>
