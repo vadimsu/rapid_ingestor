@@ -124,7 +124,7 @@ seastar::future<> Listener::listen(seastar::sstring ip, uint16_t port,
 					protocol = seastar::make_shared<OtelProtocol>(addr);
 				}
 				protocol->setMetrics(source_metrics);
-				fmt::print("Protocol type {}\n", protocol_type);
+//				fmt::print("Protocol type {}\n", protocol_type);
 				auto conn = seastar::make_lw_shared<Connection>(
 					std::move(fd), addr, protocol_type == "otel", secure,
 					_admission ? max_input_bytes : 0, _admission);
