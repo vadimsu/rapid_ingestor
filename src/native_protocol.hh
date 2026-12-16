@@ -25,7 +25,6 @@
 #include <seastar/core/coroutine.hh>
 #include <seastar/core/future.hh>
 #include <seastar/core/iostream.hh>
-#include <seastar/core/scattered_message.hh>
 #include <seastar/core/seastar.hh>
 #include <seastar/core/shared_ptr.hh>
 #include <seastar/core/sstring.hh>
@@ -237,17 +236,14 @@ inline void appendJsonEscapedString(std::string& out, const seastar::sstring& s)
 // One column of an insert batch: a name, its ClickHouse wire type name (must
 // match a type decodeScalar()/the server understands - String or an
 // unsigned/signed fixed-width integer), and a closure that appends this
-// column's values (in row order) onto the Block being built. `append`, when
-// present, adds the same bytes as owned/scoped fragments for zero-copy network
-// sends; `encode` remains the contiguous fallback used by spill serialization.
-// Keeping the encoding behind closures lets insertRows() stay agnostic of the
-// column's underlying value type (seastar::sstring vs uint64_t, ...).
+// column's values (in row order) onto the Block being built. Keeping the
+// encoding behind a closure lets insertRows() stay agnostic of the column's
+// underlying value type (seastar::sstring vs uint64_t, ...).
 struct Column {
 	seastar::sstring name;
 	seastar::sstring type;
 	size_t encoded_size = 0; // bytes encode() will append - precomputed so the caller can reserve() once
 	std::function<void(seastar::sstring&)> encode;
-	std::function<void(seastar::scattered_message<char>&)> append;
 	Column(): encoded_size(0){}
 	Column(const Column&) = delete;
 	Column& operator=(const Column&) = delete;
@@ -256,14 +252,12 @@ struct Column {
 		type = std::move(other.type);
 		encoded_size = other.encoded_size;
 		encode = std::move(other.encode);
-		append = std::move(other.append);
 	}
 	Column& operator=(Column&& other){
 		name = std::move(other.name);
 		type = std::move(other.type);
 		encoded_size = other.encoded_size;
 		encode = std::move(other.encode);
-		append = std::move(other.append);
 		return *this;
 	}
 };
@@ -303,8 +297,7 @@ struct InsertTiming {
 // no further per-row encoding work. Used by ClickHouseSink's double-buffered
 // per-column encoding, where each column's bytes are built up incrementally
 // as rows are added rather than from a std::vector<T> of values. The shared
-// backing storage is retained by both contiguous and scattered encoders so a
-// timed-out insert can still serialize the exact batch for retry.
+// backing storage keeps the exact batch available for timeout retries.
 inline Column makePrebakedRawColumn(seastar::sstring&& name, seastar::sstring&& type, seastar::sstring&& serialized_data) {
 	Column col;
 	col.name = std::move(name);
@@ -313,10 +306,6 @@ inline Column makePrebakedRawColumn(seastar::sstring&& name, seastar::sstring&& 
 	col.encoded_size = storage->size();
 	col.encode = [storage](seastar::sstring& out) {
 		out.append(storage->data(), storage->size()); // 1 bulk copy, 0 string loops
-	};
-	col.append = [storage](seastar::scattered_message<char>& out) {
-		out.append_static(storage->data(), storage->size());
-		out.on_delete([storage] {});
 	};
 	return col;
 }
@@ -340,11 +329,6 @@ inline Column makePrebakedRawColumnShared(
 	auto shared_storage = std::move(storage);
 	col.encode = [shared_storage, offset, length](seastar::sstring& out) {
 		out.append(shared_storage->data() + offset, length);
-	};
-	col.append = [shared_storage, offset, length](
-			seastar::scattered_message<char>& out) {
-		out.append_static(shared_storage->data() + offset, length);
-		out.on_delete([shared_storage] {});
 	};
 	return col;
 }
@@ -553,26 +537,16 @@ public:
 		auto wireBuildStarted = std::chrono::steady_clock::now();
 		InsertTiming timing;
 
-		seastar::scattered_message<char> dataMessage;
-		seastar::sstring dataHeader;
-		putVarUInt(dataHeader, static_cast<uint64_t>(ClientPacket::Data));
-		putString(dataHeader, seastar::sstring());
-		appendDefaultBlockInfo(dataHeader);
-		putVarUInt(dataHeader, batch->columns.size());
-		putVarUInt(dataHeader, numRows);
-		dataMessage.append(std::move(dataHeader));
+		seastar::sstring dataBuf;
+		putVarUInt(dataBuf, static_cast<uint64_t>(ClientPacket::Data));
+		putString(dataBuf, seastar::sstring());
+		appendDefaultBlockInfo(dataBuf);
+		putVarUInt(dataBuf, batch->columns.size());
+		putVarUInt(dataBuf, numRows);
 		for (const auto& col : batch->columns) {
-			seastar::sstring columnHeader;
-			putString(columnHeader, col.name);
-			putString(columnHeader, col.type);
-			dataMessage.append(std::move(columnHeader));
-			if (col.append) {
-				col.append(dataMessage);
-			} else {
-				seastar::sstring encoded;
-				col.encode(encoded);
-				dataMessage.append(std::move(encoded));
-			}
+			putString(dataBuf, col.name);
+			putString(dataBuf, col.type);
+			col.encode(dataBuf);
 		}
 		timing.wire_build_ns = std::chrono::duration_cast<
 			std::chrono::nanoseconds>(
@@ -580,7 +554,7 @@ public:
 		for (const auto& col : batch->columns) {
 			timing.payload_bytes += col.encoded_size;
 		}
-		co_await _connection->send(std::move(dataMessage));
+		co_await _connection->send(std::move(dataBuf));
 
 		seastar::sstring endBuf;
 		appendEmptyDataMarker(endBuf);
