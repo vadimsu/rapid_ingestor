@@ -162,6 +162,7 @@ private:
 	PersistentSpillQueue _bufferedBatches;
 	uint64_t _bufferedBatchRows = 0;
 	ComponentMetricsHandle* _metrics = nullptr;
+	uint64_t _encodeSampleCounter = 0;
 };
 
 } // namespace RapidIngestor

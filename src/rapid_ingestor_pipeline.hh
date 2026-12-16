@@ -36,6 +36,11 @@ struct ComponentMetricsHandle {
 		uint64_t flush_failures = 0;
 		uint64_t retries = 0;
 		uint64_t insert_latency_ns = 0;
+		uint64_t record_encode_sample_ns = 0;
+		uint64_t record_encode_samples = 0;
+		uint64_t wire_build_ns = 0;
+		uint64_t wire_batch_rows = 0;
+		uint64_t wire_batch_bytes = 0;
 		uint64_t backpressure_ns = 0;
 		uint64_t pending_rows = 0;
 		int64_t connection_state = 0;

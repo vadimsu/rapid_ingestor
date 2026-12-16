@@ -35,6 +35,7 @@
 #include <seastar/net/tls.hh>
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -291,6 +292,11 @@ struct ColumnBatch {
 	}
 };
 
+struct InsertTiming {
+	uint64_t wire_build_ns = 0;
+	uint64_t payload_bytes = 0;
+};
+
 // Builds a column whose values are already wire-encoded verbatim in
 // `serialized_data` (e.g. VarUInt-length-prefixed strings, or fixed-width
 // Int64/UInt8 values) - just hands the buffer off to the Block encoder with
@@ -504,14 +510,14 @@ public:
 	// Block sent for it, in order - this generalizes what used to be a
 	// hardcoded (event UInt64, payload String) shape to whatever columns the
 	// caller built with makeStringColumn()/makeUInt64Column().
-	seastar::future<> insertRows(
+	seastar::future<InsertTiming> insertRows(
 			seastar::sstring table,
 			seastar::lw_shared_ptr<ColumnBatch> batch) {
 		// with_timeout() does not cancel this coroutine. Keep the connection
 		// alive until the abandoned insert has finished unwinding.
 		auto self = shared_from_this();
 		if (batch->empty()) {
-			co_return;
+			co_return InsertTiming{};
 		}
 		seastar::sstring queryText = "INSERT INTO ";
 		queryText += table;
@@ -544,6 +550,8 @@ public:
 		}
 
 		const size_t numRows = batch->rows;
+		auto wireBuildStarted = std::chrono::steady_clock::now();
+		InsertTiming timing;
 
 		seastar::scattered_message<char> dataMessage;
 		seastar::sstring dataHeader;
@@ -566,6 +574,12 @@ public:
 				dataMessage.append(std::move(encoded));
 			}
 		}
+		timing.wire_build_ns = std::chrono::duration_cast<
+			std::chrono::nanoseconds>(
+				std::chrono::steady_clock::now() - wireBuildStarted).count();
+		for (const auto& col : batch->columns) {
+			timing.payload_bytes += col.encoded_size;
+		}
 		co_await _connection->send(std::move(dataMessage));
 
 		seastar::sstring endBuf;
@@ -574,12 +588,14 @@ public:
 		co_await _connection->flush();
 
 		co_await drainResponses(nullptr);
+		co_return timing;
 	}
 
-	seastar::future<> insertRows(seastar::sstring table, ColumnBatch&& batch) {
-		co_await insertRows(
+	seastar::future<InsertTiming> insertRows(seastar::sstring table, ColumnBatch&& batch) {
+		auto timing = co_await insertRows(
 			std::move(table),
 			seastar::make_lw_shared<ColumnBatch>(std::move(batch)));
+		co_return timing;
 	}
 
 private:

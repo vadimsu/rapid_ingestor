@@ -567,8 +567,18 @@ uint64_t ClickHouseSink::getBufferedRows() const {
 // returns immediately. `frame`'s string_views must not be retained past
 // this call - they point into transient parser buffers.
 void ClickHouseSink::add(std::string_view tag, const StackLogFrame& frame) {
+	const bool sampleEncode = _metrics && ((_encodeSampleCounter++ & 1023u) == 0);
+	const auto encodeStarted = sampleEncode
+		? std::chrono::steady_clock::now()
+		: std::chrono::steady_clock::time_point{};
 	if (!_columns.empty()) {
 		addColumns(frame);
+		if (sampleEncode) {
+			_metrics->record_encode_sample_ns += std::chrono::duration_cast<
+				std::chrono::nanoseconds>(
+					std::chrono::steady_clock::now() - encodeStarted).count();
+			++_metrics->record_encode_samples;
+		}
 		return;
 	}
 	_scratchBuffer = {};
@@ -576,6 +586,12 @@ void ClickHouseSink::add(std::string_view tag, const StackLogFrame& frame) {
 		encodeRecordJsonInto(_scratchBuffer, frame);
 	} else {
 		encodeRecordFlatText(_scratchBuffer, frame);
+	}
+	if (sampleEncode) {
+		_metrics->record_encode_sample_ns += std::chrono::duration_cast<
+			std::chrono::nanoseconds>(
+				std::chrono::steady_clock::now() - encodeStarted).count();
+		++_metrics->record_encode_samples;
 	}
 	auto size = _scratchBuffer.size();
 	ClickHouseNative::putVarUInt(_payloadColumnData[_payloadColumnDataIdx], _scratchBuffer.size());
@@ -812,15 +828,16 @@ seastar::future<> ClickHouseSink::flush() {
 //	fmt::print(stderr, "ClickHouse sink: flushing {} rows ({})\n",
 //		rows, retrying ? "buffered" : "pending");
 	bool inserted = false;
+	ClickHouseNative::InsertTiming insertTiming;
 	std::exception_ptr insert_error;
 	auto insert_started = std::chrono::steady_clock::now();
 	try {
 		if (_insertTimeout.count() > 0) {
-			co_await seastar::with_timeout(
+			insertTiming = co_await seastar::with_timeout(
 				std::chrono::steady_clock::now() + _insertTimeout,
 				_conn->insertRows(_table, batch));
 		} else {
-			co_await _conn->insertRows(_table, batch);
+			insertTiming = co_await _conn->insertRows(_table, batch);
 		}
 		inserted = true;
 	} catch (...) {
@@ -831,6 +848,11 @@ seastar::future<> ClickHouseSink::flush() {
 		_metrics->insert_latency_ns += std::chrono::duration_cast<
 			std::chrono::nanoseconds>(
 				std::chrono::steady_clock::now() - insert_started).count();
+		if (inserted) {
+			_metrics->wire_build_ns += insertTiming.wire_build_ns;
+			_metrics->wire_batch_rows += rows;
+			_metrics->wire_batch_bytes += insertTiming.payload_bytes;
+		}
 	}
 	if (insert_error) {
 		if (_metrics) {

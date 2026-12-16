@@ -93,6 +93,21 @@ void ComponentMetricsRegistry::registerComponent(std::string_view component,
 			[value = value.get()] { return value->counters.retries; }));
 		definitions.push_back(seastar::metrics::make_counter("insert_latency_nanoseconds_total",
 			[value = value.get()] { return value->counters.insert_latency_ns; }));
+		definitions.push_back(seastar::metrics::make_counter(
+			"record_encode_sample_nanoseconds_total",
+			[value = value.get()] { return value->counters.record_encode_sample_ns; }));
+		definitions.push_back(seastar::metrics::make_counter(
+			"record_encode_samples_total",
+			[value = value.get()] { return value->counters.record_encode_samples; }));
+		definitions.push_back(seastar::metrics::make_counter(
+			"wire_build_nanoseconds_total",
+			[value = value.get()] { return value->counters.wire_build_ns; }));
+		definitions.push_back(seastar::metrics::make_counter(
+			"wire_batch_rows_total",
+			[value = value.get()] { return value->counters.wire_batch_rows; }));
+		definitions.push_back(seastar::metrics::make_counter(
+			"wire_batch_bytes_total",
+			[value = value.get()] { return value->counters.wire_batch_bytes; }));
 		definitions.push_back(seastar::metrics::make_counter("backpressure_nanoseconds_total",
 			[value = value.get()] { return value->counters.backpressure_ns; }));
 		definitions.push_back(seastar::metrics::make_gauge("connection_state",
