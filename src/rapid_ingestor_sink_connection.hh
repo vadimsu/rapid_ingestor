@@ -2,6 +2,7 @@
 
 #include <seastar/net/api.hh>
 #include <seastar/core/iostream.hh>
+#include <seastar/core/scattered_message.hh>
 #include <seastar/core/shared_ptr.hh>
 #include <seastar/core/when_all.hh>
 #include <deque>
@@ -21,11 +22,17 @@ public:
 	seastar::input_stream<char>& input() { return _input; }
 
 	seastar::future<> send(seastar::sstring buffer) {
+		seastar::scattered_message<char> message;
+		message.append(std::move(buffer));
+		return send(std::move(message));
+	}
+
+	seastar::future<> send(seastar::scattered_message<char> message) {
 		if (_dead) {
 			return seastar::make_exception_future<>(
 				std::runtime_error("sink connection is closed"));
 		}
-		_queue.push_back(std::move(buffer));
+		_queue.push_back(std::move(message));
 		if (!_transmitting) {
 			_transmitting = true;
 			_tx_finished = transmit();
@@ -85,9 +92,9 @@ private:
 		try {
 			for (;;) {
 				while (!_queue.empty()) {
-					auto buffer = std::move(_queue.front());
+					auto message = std::move(_queue.front());
 					_queue.pop_front();
-					co_await _output.write(std::move(buffer));
+					co_await _output.write(std::move(message));
 				}
 				co_await _output.flush();
 				if (_queue.empty()) {
@@ -106,7 +113,7 @@ private:
 	seastar::connected_socket _socket;
 	seastar::input_stream<char> _input;
 	seastar::output_stream<char> _output;
-	std::deque<seastar::sstring> _queue;
+	std::deque<seastar::scattered_message<char>> _queue;
 	seastar::future<> _tx_finished = seastar::make_ready_future<>();
 	bool _transmitting = false;
 	bool _dead = false;

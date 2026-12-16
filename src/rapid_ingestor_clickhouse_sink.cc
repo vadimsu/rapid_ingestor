@@ -208,9 +208,8 @@ static seastar::sstring serializeBatch(const ClickHouseNative::ColumnBatch& batc
 	for (const auto& column : batch.columns) {
 		detail::putBytes(out, std::string_view(column.name.data(), column.name.size()));
 		detail::putBytes(out, std::string_view(column.type.data(), column.type.size()));
-		seastar::sstring encoded;
-		column.encode(encoded);
-		detail::putBytes(out, encoded);
+		ClickHouseNative::putVarUInt(out, column.encoded_size);
+		column.encode(out);
 	}
 	return out;
 }
