@@ -34,6 +34,7 @@
 #include <seastar/net/tls.hh>
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -236,8 +237,8 @@ inline void appendJsonEscapedString(std::string& out, const seastar::sstring& s)
 // match a type decodeScalar()/the server understands - String or an
 // unsigned/signed fixed-width integer), and a closure that appends this
 // column's values (in row order) onto the Block being built. Keeping the
-// encoding behind a closure lets insertRows() stay agnostic of the
-// column's underlying value type (seastar::sstring vs uint64_t, ...).
+// encoding behind a closure lets insertRows() stay agnostic of the column's
+// underlying value type (seastar::sstring vs uint64_t, ...).
 struct Column {
 	seastar::sstring name;
 	seastar::sstring type;
@@ -250,13 +251,13 @@ struct Column {
 		name = std::move(other.name);
 		type = std::move(other.type);
 		encoded_size = other.encoded_size;
-		encode = other.encode;
+		encode = std::move(other.encode);
 	}
 	Column& operator=(Column&& other){
 		name = std::move(other.name);
 		type = std::move(other.type);
 		encoded_size = other.encoded_size;
-		encode = other.encode;
+		encode = std::move(other.encode);
 		return *this;
 	}
 };
@@ -285,19 +286,26 @@ struct ColumnBatch {
 	}
 };
 
+struct InsertTiming {
+	uint64_t wire_build_ns = 0;
+	uint64_t payload_bytes = 0;
+};
+
 // Builds a column whose values are already wire-encoded verbatim in
 // `serialized_data` (e.g. VarUInt-length-prefixed strings, or fixed-width
 // Int64/UInt8 values) - just hands the buffer off to the Block encoder with
 // no further per-row encoding work. Used by ClickHouseSink's double-buffered
 // per-column encoding, where each column's bytes are built up incrementally
-// as rows are added rather than from a std::vector<T> of values.
+// as rows are added rather than from a std::vector<T> of values. The shared
+// backing storage keeps the exact batch available for timeout retries.
 inline Column makePrebakedRawColumn(seastar::sstring&& name, seastar::sstring&& type, seastar::sstring&& serialized_data) {
 	Column col;
 	col.name = std::move(name);
 	col.type = std::move(type);
-	col.encoded_size = serialized_data.size();
-	col.encode = [data = std::move(serialized_data)](seastar::sstring& out) {
-		out.append(data.data(), data.size()); // 1 bulk copy, 0 string loops
+	auto storage = seastar::make_lw_shared<seastar::sstring>(std::move(serialized_data));
+	col.encoded_size = storage->size();
+	col.encode = [storage](seastar::sstring& out) {
+		out.append(storage->data(), storage->size()); // 1 bulk copy, 0 string loops
 	};
 	return col;
 }
@@ -318,8 +326,9 @@ inline Column makePrebakedRawColumnShared(
 	col.name = std::move(name);
 	col.type = std::move(type);
 	col.encoded_size = length;
-	col.encode = [storage = std::move(storage), offset, length](seastar::sstring& out) {
-		out.append(storage->data() + offset, length);
+	auto shared_storage = std::move(storage);
+	col.encode = [shared_storage, offset, length](seastar::sstring& out) {
+		out.append(shared_storage->data() + offset, length);
 	};
 	return col;
 }
@@ -485,14 +494,14 @@ public:
 	// Block sent for it, in order - this generalizes what used to be a
 	// hardcoded (event UInt64, payload String) shape to whatever columns the
 	// caller built with makeStringColumn()/makeUInt64Column().
-	seastar::future<> insertRows(
+	seastar::future<InsertTiming> insertRows(
 			seastar::sstring table,
 			seastar::lw_shared_ptr<ColumnBatch> batch) {
 		// with_timeout() does not cancel this coroutine. Keep the connection
 		// alive until the abandoned insert has finished unwinding.
 		auto self = shared_from_this();
 		if (batch->empty()) {
-			co_return;
+			co_return InsertTiming{};
 		}
 		seastar::sstring queryText = "INSERT INTO ";
 		queryText += table;
@@ -525,21 +534,8 @@ public:
 		}
 
 		const size_t numRows = batch->rows;
-
-		// Compute the exact encoded size up front (mirrors appendDefaultBlockInfo's
-		// fixed 8-byte shape: two 1-byte field markers + 1-byte is_overflows +
-		// 4-byte bucket_number + 1-byte terminator) so dataBuf is allocated once,
-		// instead of growing/reallocating repeatedly as fields are appended below.
-		size_t expectedSize = varUIntSize(static_cast<uint64_t>(ClientPacket::Data));
-		expectedSize += varUIntSize(0); // empty block-name string
-		expectedSize += 8; // appendDefaultBlockInfo()
-		expectedSize += varUIntSize(batch->columns.size());
-		expectedSize += varUIntSize(numRows);
-		for (const auto& col : batch->columns) {
-			expectedSize += varUIntSize(col.name.size()) + col.name.size();
-			expectedSize += varUIntSize(col.type.size()) + col.type.size();
-			expectedSize += col.encoded_size;
-		}
+		auto wireBuildStarted = std::chrono::steady_clock::now();
+		InsertTiming timing;
 
 		seastar::sstring dataBuf;
 		putVarUInt(dataBuf, static_cast<uint64_t>(ClientPacket::Data));
@@ -552,6 +548,12 @@ public:
 			putString(dataBuf, col.type);
 			col.encode(dataBuf);
 		}
+		timing.wire_build_ns = std::chrono::duration_cast<
+			std::chrono::nanoseconds>(
+				std::chrono::steady_clock::now() - wireBuildStarted).count();
+		for (const auto& col : batch->columns) {
+			timing.payload_bytes += col.encoded_size;
+		}
 		co_await _connection->send(std::move(dataBuf));
 
 		seastar::sstring endBuf;
@@ -560,12 +562,14 @@ public:
 		co_await _connection->flush();
 
 		co_await drainResponses(nullptr);
+		co_return timing;
 	}
 
-	seastar::future<> insertRows(seastar::sstring table, ColumnBatch&& batch) {
-		co_await insertRows(
+	seastar::future<InsertTiming> insertRows(seastar::sstring table, ColumnBatch&& batch) {
+		auto timing = co_await insertRows(
 			std::move(table),
 			seastar::make_lw_shared<ColumnBatch>(std::move(batch)));
+		co_return timing;
 	}
 
 private:
