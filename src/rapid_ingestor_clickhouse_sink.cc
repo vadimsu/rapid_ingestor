@@ -129,17 +129,17 @@ inline std::string_view getBytes(std::string_view in, size_t& pos) {
 	return result;
 }
 
-inline void jsonEscapeInto(seastar::sstring& out, std::string_view s) {
+inline void jsonEscapeInto(std::string& out, std::string_view s) {
 	ClickHouseNative::appendJsonEscapedString(out, seastar::sstring(s.data(), s.size()));
 }
 
-inline void appendChar(seastar::sstring& out, char value) {
-	out.append(&value, 1);
+inline void appendChar(std::string& out, char value) {
+	out.push_back(value);
 }
 
 // Renders one field's value as JSON, recursing into nested maps (captured by
 // parse_msgpack_map_zero_copy() as a raw, not-yet-decoded msgpack span).
-inline void encodeValueAsJson(seastar::sstring& out, const MsgPackElement& elem) {
+inline void encodeValueAsJson(std::string& out, const MsgPackElement& elem) {
 	switch (elem.type) {
 		case MsgPackType::String:
 			appendChar(out, '"');
@@ -174,7 +174,7 @@ inline void encodeValueAsJson(seastar::sstring& out, const MsgPackElement& elem)
 // same shape, just without JSON quoting/escaping - nested maps become
 // "{k=v;k2=v2}". Deliberately minimal, matching the "simple string
 // serialization" the mode is meant to provide.
-inline void encodeValueAsFlatText(seastar::sstring& out, const MsgPackElement& elem) {
+inline void encodeValueAsFlatText(std::string& out, const MsgPackElement& elem) {
 	switch (elem.type) {
 		case MsgPackType::Integer:{
 			char buf[24];
@@ -249,7 +249,7 @@ static uint64_t serializedBatchRows(std::string_view input) {
 // Used by tag_map/dynamic/json modes - they all insert the same JSON text,
 // the DDL added in ClickHouseSink::start() is what actually projects it into
 // Map/Variant/JSON columns server-side.
-inline void encodeRecordJsonInto(seastar::sstring& out, const StackLogFrame& frame) {
+inline void encodeRecordJsonInto(std::string& out, const StackLogFrame& frame) {
 	detail::appendChar(out, '{');
 	for (size_t i = 0; i < frame.count; ++i) {
 		if (i) detail::appendChar(out, ',');
@@ -261,15 +261,15 @@ inline void encodeRecordJsonInto(seastar::sstring& out, const StackLogFrame& fra
 	detail::appendChar(out, '}');
 }
 
-inline seastar::sstring encodeRecordJson(const StackLogFrame& frame) {
-	seastar::sstring out;
+inline std::string encodeRecordJson(const StackLogFrame& frame) {
+	std::string out;
 	encodeRecordJsonInto(out, frame);
 	return out;
 }
 
 // Encodes a full record as flat "key=value,key2=value2" text. Used by
 // raw_text mode.
-inline void encodeRecordFlatText(seastar::sstring& out, const StackLogFrame& frame) {
+inline void encodeRecordFlatText(std::string& out, const StackLogFrame& frame) {
 	for (size_t i = 0; i < frame.count; ++i) {
 		if (i) detail::appendChar(out, ',');
 		out.append(frame.elements[i].key.data(), frame.elements[i].key.size());
@@ -306,8 +306,11 @@ ClickHouseSink::ClickHouseSink(const Sink& config)
 		, _bufferedBatches(shardSpillPath(config),
 			config.spill_max_bytes ? config.spill_max_bytes : config.max_batch_bytes * 16) {
 	_payloadColumnDataIdx = 0;
-	_payloadColumnData[0] = seastar::sstring();
-	_payloadColumnData[1] = seastar::sstring();
+	_payloadColumnData[0] = {};
+	_payloadColumnData[0].reserve(_maxBatchBytes + 65536);
+	_payloadColumnData[1] = {};
+	_payloadColumnData[1].reserve(_maxBatchBytes + 65536);
+	_scratchBuffer.reserve(65536);
 	if (!config.columns.empty()) {
 		// Multi-column superset schema: config.columns is a subset of
 		// the input record's fields, each mapped onto its own
@@ -321,6 +324,8 @@ ClickHouseSink::ClickHouseSink(const Sink& config)
 			cs.target = c.target_column.empty() ? c.source : c.target_column;
 			cs.type = parseCHColumnType(c.type);
 			cs.encoding = parseFieldEncoding(c.encoding, FieldEncoding::Json);
+			cs.buffers[0].reserve(reserve_bytes);
+			cs.buffers[1].reserve(reserve_bytes);
 		}
 	}
 }
@@ -616,7 +621,7 @@ seastar::future<> ClickHouseSink::waitForCapacity() {
 void ClickHouseSink::addColumns(const StackLogFrame& frame) {
 	size_t bytes_added = 0;
 	for (auto& col : _columns) {
-		seastar::sstring& buf = col.buffers[_payloadColumnDataIdx];
+		std::string& buf = col.buffers[_payloadColumnDataIdx];
 		size_t before = buf.size();
 		auto opt_elem = frame.find(col.source);
 		switch (col.type) {
@@ -805,8 +810,8 @@ seastar::future<> ClickHouseSink::flush() {
 		++_metrics->flushes;
 		_metrics->pending_rows = _pendingRows + _bufferedBatchRows + _inFlightRows;
 	}
-	fmt::print(stderr, "ClickHouse sink: flushing {} rows ({})\n",
-		rows, retrying ? "buffered" : "pending");
+//	fmt::print(stderr, "ClickHouse sink: flushing {} rows ({})\n",
+//		rows, retrying ? "buffered" : "pending");
 	bool inserted = false;
 	std::exception_ptr insert_error;
 	auto insert_started = std::chrono::steady_clock::now();
@@ -853,7 +858,7 @@ seastar::future<> ClickHouseSink::flush() {
 		scheduleReconnect();
 	}
 	if (inserted) {
-		fmt::print(stderr, "ClickHouse sink: inserted {} rows\n", rows);
+//		fmt::print(stderr, "ClickHouse sink: inserted {} rows\n", rows);
 		_rowsInserted += rows;
 		if (_metrics) {
 			_metrics->rows_inserted += rows;

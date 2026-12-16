@@ -103,6 +103,17 @@ inline void putVarUInt(seastar::sstring& out, uint64_t value) {
 	} while (value);
 }
 
+inline void putVarUInt(std::string& out, uint64_t value) {
+	do {
+		uint8_t b = value & 0x7f;
+		value >>= 7;
+		if (value) {
+			b |= 0x80;
+		}
+		out.push_back(static_cast<char>(b));
+	} while (value);
+}
+
 inline void putString(seastar::sstring& out, const seastar::sstring& s) {
 	putVarUInt(out, s.size());
 	out.append(s.data(), s.size());
@@ -115,9 +126,26 @@ inline void putString(seastar::sstring& out, std::string_view s) {
 	out.append(s.data(), s.size());
 }
 
+inline void putString(std::string& out, const seastar::sstring& s) {
+	putVarUInt(out, s.size());
+	out.append(s.data(), s.size());
+}
+
+inline void putString(std::string& out, std::string_view s) {
+	putVarUInt(out, s.size());
+	out.append(s.data(), s.size());
+}
+
 inline void putUInt64(seastar::sstring& out, uint64_t v) {
 	for (int i = 0; i < 8; ++i) {
 		appendChar(out, static_cast<char>(v & 0xff));
+		v >>= 8;
+	}
+}
+
+inline void putUInt64(std::string& out, uint64_t v) {
+	for (int i = 0; i < 8; ++i) {
+		out.push_back(static_cast<char>(v & 0xff));
 		v >>= 8;
 	}
 }
@@ -128,10 +156,22 @@ inline void putInt64(seastar::sstring& out, int64_t v) {
 	putUInt64(out, static_cast<uint64_t>(v));
 }
 
+inline void putInt64(std::string& out, int64_t v) {
+	putUInt64(out, static_cast<uint64_t>(v));
+}
+
 inline void putInt32(seastar::sstring& out, int32_t v) {
 	uint32_t u = static_cast<uint32_t>(v);
 	for (int i = 0; i < 4; ++i) {
 		appendChar(out, static_cast<char>(u & 0xff));
+		u >>= 8;
+	}
+}
+
+inline void putInt32(std::string& out, int32_t v) {
+	uint32_t u = static_cast<uint32_t>(v);
+	for (int i = 0; i < 4; ++i) {
+		out.push_back(static_cast<char>(u & 0xff));
 		u >>= 8;
 	}
 }
@@ -166,6 +206,27 @@ inline void appendJsonEscapedString(seastar::sstring& out, const seastar::sstrin
 					out += buf;
 				} else {
 					appendChar(out, static_cast<char>(c));
+				}
+		}
+	}
+}
+
+inline void appendJsonEscapedString(std::string& out, const seastar::sstring& s) {
+	for (size_t i = 0; i < s.size(); ++i) {
+		unsigned char c = static_cast<unsigned char>(s[i]);
+		switch (c) {
+			case '"': out += "\\\""; break;
+			case '\\': out += "\\\\"; break;
+			case '\n': out += "\\n"; break;
+			case '\r': out += "\\r"; break;
+			case '\t': out += "\\t"; break;
+			default:
+				if (c < 0x20) {
+					char buf[7];
+					std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+					out += buf;
+				} else {
+					out.push_back(static_cast<char>(c));
 				}
 		}
 	}
@@ -241,6 +302,14 @@ inline Column makePrebakedRawColumn(seastar::sstring&& name, seastar::sstring&& 
 	return col;
 }
 
+inline Column makePrebakedRawColumn(
+		seastar::sstring&& name, seastar::sstring&& type,
+		std::string&& serialized_data) {
+	return makePrebakedRawColumn(
+		std::move(name), std::move(type),
+		seastar::sstring(serialized_data.data(), serialized_data.size()));
+}
+
 inline Column makePrebakedRawColumnShared(
 		seastar::sstring&& name, seastar::sstring&& type,
 		seastar::lw_shared_ptr<const seastar::sstring> storage,
@@ -259,13 +328,28 @@ inline Column makePrebakedStringColumn(seastar::sstring&& name, seastar::sstring
 	return makePrebakedRawColumn(std::move(name), seastar::sstring("String"), std::move(serialized_data));
 }
 
+inline Column makePrebakedStringColumn(seastar::sstring&& name, std::string&& serialized_data) {
+	return makePrebakedRawColumn(std::move(name), seastar::sstring("String"), std::move(serialized_data));
+}
+
 // `type` must be a fixed-width 8-byte integer ClickHouse type whose native
 // wire layout is plain little-endian (Int64, UInt64, ...).
 inline Column makePrebakedIntColumn(seastar::sstring&& name, seastar::sstring type, seastar::sstring&& serialized_data) {
 	return makePrebakedRawColumn(std::move(name), std::move(type), std::move(serialized_data));
 }
 
+inline Column makePrebakedIntColumn(
+		seastar::sstring&& name, seastar::sstring type,
+		std::string&& serialized_data) {
+	return makePrebakedRawColumn(
+		std::move(name), std::move(type), std::move(serialized_data));
+}
+
 inline Column makePrebakedBoolColumn(seastar::sstring&& name, seastar::sstring&& serialized_data) {
+	return makePrebakedRawColumn(std::move(name), seastar::sstring("UInt8"), std::move(serialized_data));
+}
+
+inline Column makePrebakedBoolColumn(seastar::sstring&& name, std::string&& serialized_data) {
 	return makePrebakedRawColumn(std::move(name), seastar::sstring("UInt8"), std::move(serialized_data));
 }
 

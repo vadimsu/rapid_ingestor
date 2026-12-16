@@ -76,7 +76,7 @@ struct ColumnState {
 	seastar::sstring target;
 	CHColumnType type = CHColumnType::String;
 	FieldEncoding encoding = FieldEncoding::Json;
-	seastar::sstring buffers[2];
+	std::string buffers[2];
 
 };
 
@@ -145,9 +145,9 @@ private:
 	seastar::sstring _tlsKey;
 	seastar::sstring _tlsServerName;
 	seastar::lw_shared_ptr<ClickHouseNative::ClickHouseNativeConnection> _conn;
-	seastar::sstring _payloadColumnData[2];
+	std::string _payloadColumnData[2];
 	int _payloadColumnDataIdx;
-	seastar::sstring _scratchBuffer;
+	std::string _scratchBuffer;
 	std::vector<ColumnState> _columns;
 	size_t _pendingRows = 0;
 	size_t _pendingBytes = 0;
