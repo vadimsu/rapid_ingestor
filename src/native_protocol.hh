@@ -392,33 +392,32 @@ public:
 	// drain metadata until the schema block, send one Data block with the
 	// rows, then the empty end-of-input marker.
 	//
-	// NOTE: table/batch are taken BY VALUE (not by reference) deliberately.
-	// This is a coroutine - a reference parameter would only extend the
-	// referred-to object's lifetime if the *caller* keeps it alive across
-	// every co_await here. Callers that invoke this from inside a `.then()`
-	// continuation (rather than co_await'ing it directly from another
-	// coroutine) have their closure - and anything it captured by reference -
-	// destroyed as soon as the call expression returns the coroutine's
-	// future, which is long before the coroutine itself finishes running.
-	// Taking these by value copies/moves the data into this coroutine's own
-	// frame at the call site, so it stays valid for the whole call.
+	// The batch is shared explicitly because this coroutine may outlive its
+	// caller when wrapped in with_timeout(). A timed-out future does not
+	// cancel the underlying coroutine, so a reference to the caller's local
+	// batch would become dangling while the native insert is still unwinding.
 	//
-	// `batch.columns` drives both the INSERT's explicit column list and the
+	// `batch->columns` drives both the INSERT's explicit column list and the
 	// Block sent for it, in order - this generalizes what used to be a
 	// hardcoded (event UInt64, payload String) shape to whatever columns the
 	// caller built with makeStringColumn()/makeUInt64Column().
-	seastar::future<> insertRows(seastar::sstring table, ColumnBatch& batch) {
-		if (batch.empty()) {
+	seastar::future<> insertRows(
+			seastar::sstring table,
+			seastar::lw_shared_ptr<ColumnBatch> batch) {
+		// with_timeout() does not cancel this coroutine. Keep the connection
+		// alive until the abandoned insert has finished unwinding.
+		auto self = shared_from_this();
+		if (batch->empty()) {
 			co_return;
 		}
 		seastar::sstring queryText = "INSERT INTO ";
 		queryText += table;
 		queryText += " (";
-		for (size_t i = 0; i < batch.columns.size(); ++i) {
+		for (size_t i = 0; i < batch->columns.size(); ++i) {
 			if (i) {
 				queryText += ", ";
 			}
-			queryText.append(batch.columns[i].name.data(), batch.columns[i].name.size());
+			queryText.append(batch->columns[i].name.data(), batch->columns[i].name.size());
 		}
 		queryText += ") VALUES";
 		seastar::sstring queryBuf;
@@ -441,7 +440,7 @@ public:
 			co_await handleMetadataPacket(packetType);
 		}
 
-		const size_t numRows = batch.rows;
+		const size_t numRows = batch->rows;
 
 		// Compute the exact encoded size up front (mirrors appendDefaultBlockInfo's
 		// fixed 8-byte shape: two 1-byte field markers + 1-byte is_overflows +
@@ -450,9 +449,9 @@ public:
 		size_t expectedSize = varUIntSize(static_cast<uint64_t>(ClientPacket::Data));
 		expectedSize += varUIntSize(0); // empty block-name string
 		expectedSize += 8; // appendDefaultBlockInfo()
-		expectedSize += varUIntSize(batch.columns.size());
+		expectedSize += varUIntSize(batch->columns.size());
 		expectedSize += varUIntSize(numRows);
-		for (const auto& col : batch.columns) {
+		for (const auto& col : batch->columns) {
 			expectedSize += varUIntSize(col.name.size()) + col.name.size();
 			expectedSize += varUIntSize(col.type.size()) + col.type.size();
 			expectedSize += col.encoded_size;
@@ -462,9 +461,9 @@ public:
 		putVarUInt(dataBuf, static_cast<uint64_t>(ClientPacket::Data));
 		putString(dataBuf, seastar::sstring());
 		appendDefaultBlockInfo(dataBuf);
-		putVarUInt(dataBuf, batch.columns.size());
+		putVarUInt(dataBuf, batch->columns.size());
 		putVarUInt(dataBuf, numRows);
-		for (const auto& col : batch.columns) {
+		for (const auto& col : batch->columns) {
 			putString(dataBuf, col.name);
 			putString(dataBuf, col.type);
 			col.encode(dataBuf);
@@ -480,7 +479,9 @@ public:
 	}
 
 	seastar::future<> insertRows(seastar::sstring table, ColumnBatch&& batch) {
-		co_await insertRows(std::move(table), batch);
+		co_await insertRows(
+			std::move(table),
+			seastar::make_lw_shared<ColumnBatch>(std::move(batch)));
 	}
 
 private:

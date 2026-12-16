@@ -677,6 +677,10 @@ seastar::future<> ClickHouseSink::flush() {
 	if (_pendingRows == 0 && _bufferedBatches.empty()) {
 		co_return;
 	}
+	_flushInProgress = true;
+	auto clearFlushInProgress = seastar::defer([this] {
+		_flushInProgress = false;
+	});
 	if (!_conn) {
 		// A size-triggered flush can run while the destination is down. Keep
 		// the batch durable instead of leaving it in the active RAM buffer
@@ -710,12 +714,15 @@ seastar::future<> ClickHouseSink::flush() {
 					col.buffers[idx] = {};
 				}
 			}
+			// The active buffers have been detached. Reset only their
+			// counters before the first await so records added while the
+			// batch is being buffered remain accounted for.
+			_pendingRows = 0;
+			_pendingBytes = 0;
 			// push() can throw (e.g. the in-memory/spill queue is at its
 			// byte cap). Either way this batch's slot in the active buffer
-			// is being vacated, so the pending counters must be reset and
-			// capacity released regardless of outcome - otherwise a failed
-			// push leaves _pendingRows permanently desynced from the
-			// (already-moved-from) active buffers.
+			// is already vacated, so capacity must be released regardless
+			// of outcome.
 			try {
 				co_await _bufferedBatches.push(serializeBatch(pending));
 				_bufferedBatchRows += pending.rows;
@@ -727,14 +734,12 @@ seastar::future<> ClickHouseSink::flush() {
 				fmt::print(stderr, "ClickHouse sink: dropping {} buffered rows "
 					"for '{}' - buffered queue is full\n", pending.rows, _table);
 			}
-			_pendingRows = 0;
-			_pendingBytes = 0;
 			_capacityAvailable.broadcast();
 		}
 		co_return;
 	}
 
-	ClickHouseNative::ColumnBatch batch;
+	auto batch = seastar::make_lw_shared<ClickHouseNative::ColumnBatch>();
 	bool retrying = !_bufferedBatches.empty();
 	size_t batchBytes = 0;
 	if (retrying) {
@@ -742,7 +747,7 @@ seastar::future<> ClickHouseSink::flush() {
 		batchBytes = record->size();
 		bool invalid = false;
 		try {
-			batch = deserializeBatch(record);
+			*batch = deserializeBatch(record);
 		} catch (const std::exception& e) {
 			fmt::print(stderr, "ClickHouse sink: dropping invalid spilled batch: {}\n", e.what());
 			invalid = true;
@@ -757,9 +762,9 @@ seastar::future<> ClickHouseSink::flush() {
 			});
 			co_return;
 		}
-		_bufferedBatchRows -= batch.rows;
+		_bufferedBatchRows -= batch->rows;
 	} else {
-		batch.rows = _pendingRows;
+		batch->rows = _pendingRows;
 		batchBytes = _pendingBytes;
 	}
 	auto idx = _payloadColumnDataIdx;
@@ -767,7 +772,7 @@ seastar::future<> ClickHouseSink::flush() {
 
 	if (!retrying && _columns.empty()) {
 		_payloadColumnData[_payloadColumnDataIdx] = {};
-		batch.columns.push_back(ClickHouseNative::makePrebakedStringColumn(
+		batch->columns.push_back(ClickHouseNative::makePrebakedStringColumn(
 			seastar::sstring(_targetColumn), std::move(_payloadColumnData[idx])));
 	} else if (!retrying) {
 		// Attach all pre-baked per-column buffers to the batch and clear
@@ -775,15 +780,15 @@ seastar::future<> ClickHouseSink::flush() {
 		for (auto& col : _columns) {
 			switch (col.type) {
 				case CHColumnType::String:
-					batch.columns.push_back(ClickHouseNative::makePrebakedStringColumn(
+					batch->columns.push_back(ClickHouseNative::makePrebakedStringColumn(
 						seastar::sstring(col.target), std::move(col.buffers[idx])));
 					break;
 				case CHColumnType::Int64:
-					batch.columns.push_back(ClickHouseNative::makePrebakedIntColumn(
+					batch->columns.push_back(ClickHouseNative::makePrebakedIntColumn(
 						seastar::sstring(col.target), seastar::sstring("Int64"), std::move(col.buffers[idx])));
 					break;
 				case CHColumnType::Bool:
-					batch.columns.push_back(ClickHouseNative::makePrebakedBoolColumn(
+					batch->columns.push_back(ClickHouseNative::makePrebakedBoolColumn(
 						seastar::sstring(col.target), std::move(col.buffers[idx])));
 					break;
 			}
@@ -793,12 +798,8 @@ seastar::future<> ClickHouseSink::flush() {
 
 	if (!retrying) _pendingRows = 0;
 	auto table = _table;
-	_flushInProgress = true;
-	auto clearFlushInProgress = seastar::defer([this] {
-		_flushInProgress = false;
-	});
 	_capacityAvailable.broadcast();
-	auto rows = batch.rows;
+	auto rows = batch->rows;
 	_inFlightRows = rows;
 	if (_metrics) {
 		++_metrics->flushes;
@@ -858,7 +859,7 @@ seastar::future<> ClickHouseSink::flush() {
 			_metrics->rows_inserted += rows;
 			_metrics->connection_state = 1;
 		}
-		if (!retrying) _pendingBytes = 0;
+		if (!retrying) _pendingBytes -= batchBytes;
 		else {
 			try {
 				co_await _bufferedBatches.pop();
@@ -874,6 +875,7 @@ seastar::future<> ClickHouseSink::flush() {
 		// Keep the exact failed batch. It is retried by the next timer tick;
 		// importantly, rowsInserted is not advanced for failed delivery.
 		if (!retrying) {
+#if 0
 			// Same reasoning as the no-connection branch above: push() can
 			// throw if the buffered queue is full. _pendingRows/_pendingBytes
 			// for this batch were already vacated (_pendingRows at line
@@ -890,6 +892,22 @@ seastar::future<> ClickHouseSink::flush() {
 					"- buffered queue is full\n", rows, table);
 			}
 			_pendingBytes = 0;
+#else
+			// The active batch was already moved out before the insert. Keep
+			// the counters consistent even when persisting the failed batch
+			// cannot complete.
+			try {
+				co_await _bufferedBatches.push(serializeBatch(*batch));
+				_bufferedBatchRows += rows;
+			} catch (const std::exception& e) {
+				fmt::print(stderr, "ClickHouse sink: dropping {} rows for '{}' "
+					"- buffered queue is full: {}\n", rows, table, e.what());
+			} catch (...) {
+				fmt::print(stderr, "ClickHouse sink: dropping {} rows for '{}' "
+					"- buffered queue is full\n", rows, table);
+			}
+			_pendingBytes -= batchBytes;
+#endif
 		} else {
 			_bufferedBatchRows += rows;
 		}
