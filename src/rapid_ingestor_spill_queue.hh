@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <exception>
 #include <filesystem>
 #include <stdexcept>
 #include <string_view>
@@ -53,12 +54,20 @@ public:
 
 		auto file = co_await seastar::open_file_dma(
 			_path.string(), seastar::open_flags::rw | seastar::open_flags::create);
-		auto file_size = co_await file.size();
-		if (file_size != 0) {
-			auto contents = co_await file.dma_read_exactly<char>(0, file_size);
-			parse(contents.get(), contents.size());
+		std::exception_ptr error;
+		try {
+			auto file_size = co_await file.size();
+			if (file_size != 0) {
+				auto contents = co_await file.dma_read_exactly<char>(0, file_size);
+				parse(contents.get(), contents.size());
+			}
+		} catch (...) {
+			error = std::current_exception();
 		}
 		co_await file.close();
+		if (error) {
+			std::rethrow_exception(error);
+		}
 
 		// Rewrite through Seastar I/O to remove an incomplete or corrupt tail.
 		co_await rewrite();
@@ -209,10 +218,18 @@ private:
 	seastar::future<> append(std::string_view value) {
 		auto file = co_await seastar::open_file_dma(
 			_path.string(), seastar::open_flags::rw | seastar::open_flags::create);
-		auto position = co_await file.size();
-		co_await writeRecord(file, position, value);
-		co_await file.flush();
+		std::exception_ptr error;
+		try {
+			auto position = co_await file.size();
+			co_await writeRecord(file, position, value);
+			co_await file.flush();
+		} catch (...) {
+			error = std::current_exception();
+		}
 		co_await file.close();
+		if (error) {
+			std::rethrow_exception(error);
+		}
 	}
 
 	seastar::future<> rewrite() {
@@ -223,13 +240,21 @@ private:
 			_path.string(),
 			seastar::open_flags::rw | seastar::open_flags::create |
 				seastar::open_flags::truncate);
-		uint64_t position = 0;
-		for (const auto& value : _records) {
-			co_await writeRecord(file, position, *value);
-			position += alignSize(12 + value->size());
+		std::exception_ptr error;
+		try {
+			uint64_t position = 0;
+			for (const auto& value : _records) {
+				co_await writeRecord(file, position, *value);
+				position += alignSize(12 + value->size());
+			}
+			co_await file.flush();
+		} catch (...) {
+			error = std::current_exception();
 		}
-		co_await file.flush();
 		co_await file.close();
+		if (error) {
+			std::rethrow_exception(error);
+		}
 		_needsRewrite = false;
 	}
 
