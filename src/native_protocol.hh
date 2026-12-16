@@ -557,7 +557,6 @@ public:
 			seastar::sstring columnHeader;
 			putString(columnHeader, col.name);
 			putString(columnHeader, col.type);
-			putVarUInt(columnHeader, col.encoded_size);
 			dataMessage.append(std::move(columnHeader));
 			if (col.append) {
 				col.append(dataMessage);
