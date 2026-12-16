@@ -41,7 +41,14 @@
 			"max_connections":1024,
 			"rate_limit_bytes_per_second":104857600,
 			"rate_limit_burst_bytes":16777216
-		}
+		},
+		"internal": {
+                        "type": "internal_metrics",
+                        "collection_interval": 15,
+                        "include": [],
+                        "exclude": [],
+                        "shard_label": "shard"
+                }
 	},
 	"transforms": {
                 "status_router": {
@@ -71,12 +78,15 @@
 			"username":"default",
 			"password":"default",
 			"max_rows_per_insert":10000,
-			"max_batch_rows":1000000,
-			"max_batch_bytes":10485760,
-			"backpressure_pause_rows":1000000,
-			"backpressure_resume_rows":400000,
-			"backpressure_pause_bytes":209715200,
-			"backpressure_resume_bytes":104857600
+			"max_batch_rows":10000000,
+			"max_batch_bytes":104857600,
+			"backpressure_pause_rows":10000000,
+			"backpressure_resume_rows":4000000,
+			"backpressure_pause_bytes":2097152000,
+			"backpressure_resume_bytes":1048576000,
+			"insert_timeout_seconds": 1,
+			"spill_path":"/tmp/rapid_ingestor/ch_sink_spill",
+			"spill_max_bytes": 1073741824
 		},
 		"clickhouse_fluent_ok":{
 			"type":"clickhouse",
@@ -90,12 +100,15 @@
 			"username":"default",
 			"password":"default",
 			"max_rows_per_insert":10000,
-			"max_batch_rows":1000000,
-			"max_batch_bytes":10485760,
-			"backpressure_pause_rows":1000000,
-			"backpressure_resume_rows":400000,
-			"backpressure_pause_bytes":209715200,
-			"backpressure_resume_bytes":104857600
+			"max_batch_rows":10000000,
+			"max_batch_bytes":104857600,
+			"backpressure_pause_rows":10000000,
+			"backpressure_resume_rows":4000000,
+			"backpressure_pause_bytes":2097152000,
+			"backpressure_resume_bytes":1048576000,
+			"insert_timeout_seconds": 1,
+			"spill_path":"/tmp/rapid_ingestor/ch_sink_spill",
+			"spill_max_bytes": 1073741824
 		},
 		"clickhouse_fluent_errors":{
 			"type":"clickhouse",
@@ -109,12 +122,21 @@
 			"username":"default",
 			"password":"default",
 			"max_rows_per_insert":10000,
-			"max_batch_rows":1000000,
-			"max_batch_bytes":10485760,
-			"backpressure_pause_rows":1000000,
-			"backpressure_resume_rows":400000,
-			"backpressure_pause_bytes":209715200,
-			"backpressure_resume_bytes":104857600
-		}
+			"max_batch_rows":10000000,
+			"max_batch_bytes":104857600,
+			"backpressure_pause_rows":10000000,
+			"backpressure_resume_rows":4000000,
+			"backpressure_pause_bytes":2097152000,
+			"backpressure_resume_bytes":1048576000,
+			"insert_timeout_seconds": 1,
+			"spill_path":"/tmp/rapid_ingestor/ch_sink_spill",
+			"spill_max_bytes": 1073741824
+		},
+		"prometheus": {
+                        "type": "prometheus_exporter",
+                        "address": "0.0.0.0",
+                        "port": 9090,
+                        "path": "/metrics"
+                }
 	}
 }
