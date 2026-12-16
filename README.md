@@ -68,6 +68,10 @@ target (or separately using `otel_traffic_gen/build.sh`). It sends one
 request at a time per connection and reports a failure if the server does
 not return a successful gRPC status.
 
+Generated traces, metrics, and logs include representative extraction fields:
+`service.name`, `deployment.environment.name`, trace/span IDs, trace status,
+log severity, metric name, and log body.
+
 Collector statistics are printed separately for each labeled listener. Row
 counts can lag message counts while ClickHouse batches are being flushed.
 
@@ -233,6 +237,12 @@ persistent on-disk spill queue, and an opt-in internal metrics +
 Prometheus-exporter pair. Configuration loading validates component IDs,
 references, cycles, and deterministic topological ordering before any
 listener starts.
+
+OTLP records retain their complete resource payload while exposing selected
+fields such as `service.name`, `environment`, `trace_id`, `span_id`, `status`,
+`severity`, `metric_name`, and `log_body` for routing and ClickHouse columns.
+Use `rapid_ingestor validate-config <path>` to validate a file without
+starting listeners.
 
 See [config/README.md](config/README.md) for the complete field-by-field
 guide and [config/examples/](config/examples) for runnable example files

@@ -8,9 +8,11 @@
 #include <seastar/net/tls.hh>
 
 #include <nghttp2/nghttp2.h>
+#include <opentelemetry/proto/common/v1/common.pb.h>
 #include <opentelemetry/proto/collector/logs/v1/logs_service.pb.h>
 #include <opentelemetry/proto/collector/metrics/v1/metrics_service.pb.h>
 #include <opentelemetry/proto/collector/trace/v1/trace_service.pb.h>
+#include <opentelemetry/proto/resource/v1/resource.pb.h>
 
 #include <algorithm>
 #include <chrono>
@@ -80,19 +82,34 @@ std::string path_for(Signal signal) {
     return {};
 }
 
+void add_resource_attributes(
+    opentelemetry::proto::resource::v1::Resource* resource) {
+    auto* service = resource->add_attributes();
+    service->set_key("service.name");
+    service->mutable_value()->set_string_value("rapid-ingestor-traffic");
+
+    auto* environment = resource->add_attributes();
+    environment->set_key("deployment.environment.name");
+    environment->mutable_value()->set_string_value("test");
+}
+
 std::string make_request_payload(Signal signal) {
     std::string payload;
     switch (signal) {
         case Signal::Traces: {
             opentelemetry::proto::collector::trace::v1::ExportTraceServiceRequest request;
             auto* resource_spans = request.add_resource_spans();
+            add_resource_attributes(resource_spans->mutable_resource());
             auto* scope_spans = resource_spans->add_scope_spans();
             auto* span = scope_spans->add_spans();
-            span->set_trace_id("rapid-ingestor-trace");
-            span->set_span_id("rapid-ingestor-span");
+            span->set_trace_id(std::string(16, '\x01'));
+            span->set_span_id(std::string(8, '\x02'));
             span->set_name("otel-traffic-generator");
             span->set_start_time_unix_nano(1);
             span->set_end_time_unix_nano(2);
+            span->mutable_status()->set_code(
+                opentelemetry::proto::trace::v1::Status::STATUS_CODE_OK);
+            span->mutable_status()->set_message("traffic generator span");
             if (!request.SerializeToString(&payload)) {
                 throw std::runtime_error("failed to serialize trace payload");
             }
@@ -101,6 +118,7 @@ std::string make_request_payload(Signal signal) {
         case Signal::Metrics: {
             opentelemetry::proto::collector::metrics::v1::ExportMetricsServiceRequest request;
             auto* resource_metrics = request.add_resource_metrics();
+            add_resource_attributes(resource_metrics->mutable_resource());
             auto* scope_metrics = resource_metrics->add_scope_metrics();
             auto* metric = scope_metrics->add_metrics();
             metric->set_name("rapid_ingestor.traffic");
@@ -114,10 +132,16 @@ std::string make_request_payload(Signal signal) {
         case Signal::Logs: {
             opentelemetry::proto::collector::logs::v1::ExportLogsServiceRequest request;
             auto* resource_logs = request.add_resource_logs();
+            add_resource_attributes(resource_logs->mutable_resource());
             auto* scope_logs = resource_logs->add_scope_logs();
             auto* log = scope_logs->add_log_records();
             log->set_time_unix_nano(1);
             log->mutable_body()->set_string_value("rapid-ingestor OTLP traffic generator");
+            log->set_severity_text("ERROR");
+            log->set_severity_number(
+                opentelemetry::proto::logs::v1::SEVERITY_NUMBER_ERROR);
+            log->set_trace_id(std::string(16, '\x03'));
+            log->set_span_id(std::string(8, '\x04'));
             if (!request.SerializeToString(&payload)) {
                 throw std::runtime_error("failed to serialize logs payload");
             }

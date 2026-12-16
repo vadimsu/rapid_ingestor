@@ -291,6 +291,7 @@ namespace RapidIngestor{
 			const PrometheusExporterSink* getPrometheusExporterSink() const {
 				return _prometheus_exporter_sink ? &_prometheus_exporter_sink.value() : nullptr;
 			}
+			uint32_t schemaVersion() const { return _schema_version; }
 		private:
 		        	static std::string string_value(
 		        		const nlohmann::json& object, const char* key, std::string fallback = {}) {
@@ -488,11 +489,64 @@ namespace RapidIngestor{
 		        		return rule;
 		        	}
 
+                static std::vector<SinkColumn> sink_columns_value(
+                        const nlohmann::json& object) {
+				std::vector<SinkColumn> columns;
+				auto it = object.find("columns");
+				if (it == object.end()) {
+					return columns;
+				}
+				if (!it->is_array()) {
+					throw std::invalid_argument(
+						"sink columns must be an array");
+				}
+				for (size_t index = 0; index < it->size(); ++index) {
+					const auto& value = (*it)[index];
+					if (!value.is_object()) {
+						throw std::invalid_argument(fmt::format(
+							"sink columns[{}] must be an object", index));
+					}
+					SinkColumn column;
+					column.source = string_value(value, "source");
+					if (column.source.empty()) {
+						throw std::invalid_argument(fmt::format(
+							"sink columns[{}].source must not be empty", index));
+					}
+					column.target_column = string_value(
+						value, "target_column", column.source);
+					column.type = string_value(
+						value, "type", column.type);
+					column.encoding = string_value(
+						value, "encoding", column.encoding);
+					if (column.target_column.empty()) {
+						throw std::invalid_argument(fmt::format(
+							"sink columns[{}].target_column must not be empty",
+							index));
+					}
+					if (column.type != "string" && column.type != "String" &&
+						column.type != "int64" && column.type != "Int64" &&
+						column.type != "bool" && column.type != "Bool") {
+						throw std::invalid_argument(fmt::format(
+							"sink columns[{}].type '{}' is unsupported",
+							index, column.type));
+					}
+					if (!column.encoding.empty() &&
+						column.encoding != "text" && column.encoding != "json") {
+						throw std::invalid_argument(fmt::format(
+							"sink columns[{}].encoding '{}' is unsupported",
+							index, column.encoding));
+					}
+					columns.push_back(std::move(column));
+				}
+				return columns;
+			}
+
 		        	void process_pipeline_sources(const nlohmann::json& sources) {
 		        		if (!sources.is_object()) {
 		        			throw std::invalid_argument("named 'sources' must be an object");
 		        		}
 		        		for (const auto& [id, value] : sources.items()) {
+					try {
 		        			if (!value.is_object()) {
 		        				throw std::invalid_argument(fmt::format(
 		        					"source '{}' must be an object", id));
@@ -601,6 +655,10 @@ namespace RapidIngestor{
 		        			component.output_ports = output_ports_value(value);
                         component.plugin_config = value;
 		        			_pipeline.add(std::move(component));
+					} catch (const std::exception& e) {
+						throw std::invalid_argument(fmt::format(
+							"sources.{}: {}", id, e.what()));
+					}
 		        		}
 		        	}
 
@@ -645,6 +703,7 @@ namespace RapidIngestor{
 		        			value.value("insert_timeout_seconds", sink.insert_timeout_seconds);
 					sink.spill_path = string_value(value, "spill_path", sink.spill_path);
 					sink.spill_max_bytes = value.value("spill_max_bytes", sink.spill_max_bytes);
+				sink.columns = sink_columns_value(value);
 		        		return sink;
 		        	}
 
@@ -653,6 +712,7 @@ namespace RapidIngestor{
 		        			throw std::invalid_argument("named 'sinks' must be an object");
 		        		}
 		        		for (const auto& [id, value] : sinks.items()) {
+					try {
 					auto type = string_value(value, "type");
 					if (type == "prometheus_exporter") {
 						if (_prometheus_exporter_sink) {
@@ -692,6 +752,10 @@ sink.inputs};
 component.plugin_config = value;
 component.is_sink = true;
 _pipeline.add(std::move(component));
+					} catch (const std::exception& e) {
+						throw std::invalid_argument(fmt::format(
+							"sinks.{}: {}", id, e.what()));
+					}
 				}
 				if (static_cast<bool>(_internal_metrics_source) !=
 	static_cast<bool>(_prometheus_exporter_sink)) {
@@ -705,6 +769,7 @@ throw std::invalid_argument(
 		        			throw std::invalid_argument("named 'transforms' must be an object");
 		        		}
 		        		for (const auto& [id, value] : transforms.items()) {
+					try {
 		        			if (!value.is_object()) {
 		        				throw std::invalid_argument(fmt::format(
 		        					"transform '{}' must be an object", id));
@@ -764,6 +829,10 @@ throw std::invalid_argument(
 		        				}
 		        			}
 		        			_pipeline.add(std::move(component));
+					} catch (const std::exception& e) {
+						throw std::invalid_argument(fmt::format(
+							"transforms.{}: {}", id, e.what()));
+					}
 		        		}
 		        	}
 			void process_sources(nlohmann::json& jsonPayload){
@@ -984,6 +1053,28 @@ throw std::invalid_argument(
 	        		}
 			}
 			void process_json(nlohmann::json& jsonPayload){
+				auto schema_version_it = jsonPayload.find("schema_version");
+				if (schema_version_it != jsonPayload.end()) {
+					if (!schema_version_it->is_number_unsigned() &&
+						!schema_version_it->is_number_integer()) {
+						throw std::invalid_argument(
+							"schema_version must be a positive integer");
+					}
+					auto version = schema_version_it->get<int64_t>();
+					if (version <= 0 || version > std::numeric_limits<uint32_t>::max()) {
+						throw std::invalid_argument(
+							"schema_version must be a positive integer");
+					}
+					if (version != 1) {
+						throw std::invalid_argument(fmt::format(
+							"unsupported schema_version {}; supported version is 1",
+							version));
+					}
+					_schema_version = static_cast<uint32_t>(version);
+				} else {
+					// Legacy configurations predate explicit schema versioning.
+					_schema_version = 1;
+				}
 				auto sources_it = jsonPayload.find("sources");
 				auto sinks_it = jsonPayload.find("sinks");
 				if (sources_it == jsonPayload.end() || sinks_it == jsonPayload.end()) {
@@ -1025,5 +1116,6 @@ throw std::invalid_argument(
 			PipelineGraph _pipeline;
 			std::optional<InternalMetricsSource> _internal_metrics_source;
 			std::optional<PrometheusExporterSink> _prometheus_exporter_sink;
+			uint32_t _schema_version = 1;
 	};
 }

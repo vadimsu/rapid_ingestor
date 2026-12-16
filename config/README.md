@@ -13,6 +13,30 @@ The collector is started with `--config <path>`:
 bin/rapid_ingestor --config config/examples/01-minimal-forward.json --cpus 0-7
 ```
 
+Validate a configuration without starting listeners or connecting to
+ClickHouse:
+
+```sh
+bin/rapid_ingestor validate-config config/examples/01-minimal-forward.json
+```
+
+The command exits with status `0` for a valid file and status `2` for a
+configuration or schema error.
+
+## Schema versioning and migration
+
+The current configuration schema is version `1`. New configurations may set
+the top-level field explicitly:
+
+```json
+{ "schema_version": 1 }
+```
+
+If `schema_version` is omitted, the file is treated as version `1` for
+backward compatibility. Unsupported future versions are rejected before any
+listener starts. The legacy flat-array format remains supported as version 1;
+new deployments should use the named `sources`/`transforms`/`sinks` format.
+
 There are two configuration styles:
 
 - **Named pipeline (recommended)** - a Vector-style DAG of `sources`,
@@ -146,6 +170,25 @@ reference as `<id>.<port>`:
 ```json
 "inputs": ["otel_in.traces"]
 ```
+
+Each OTLP resource batch is retained losslessly in the `payload` field, while
+the pipeline emits one record per span, metric, or log record for routing and
+column extraction. Selected fields are exposed as flat fields:
+
+| Field | OTLP source | Notes |
+|---|---|---|
+| `service.name` | Resource attribute `service.name` | String |
+| `environment` | `deployment.environment.name` or `deployment.environment` | String |
+| `trace_id` | Span or log record | Lowercase hexadecimal |
+| `span_id` | Span or log record | Lowercase hexadecimal |
+| `status` | Span status code | `UNSET`, `OK`, or `ERROR` |
+| `severity` | Log severity text or number name | Text takes precedence |
+| `metric_name` | Metric name | String |
+| `log_body` | Log body AnyValue | String or JSON text |
+
+These fields can be used directly by `filter`, `route`, and ClickHouse
+multi-column sinks. See
+[10-otlp-extracted-fields.json](examples/10-otlp-extracted-fields.json).
 
 ### TLS and mutual TLS on sources
 
@@ -594,6 +637,10 @@ Configuration loading rejects, at startup, before any listener is created:
   a missing referenced environment variable, or an unreadable credential
   file.
 - A TLS-transport source without both `certificate` and `key`.
+- A missing, non-positive, or unsupported top-level `schema_version`.
+- Named component errors include their component path, for example
+  `sources.otlp_in: ...`, `transforms.errors: ...`, or
+  `sinks.traces: ...`.
 
 ## More examples
 

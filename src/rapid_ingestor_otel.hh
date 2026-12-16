@@ -1,9 +1,12 @@
 #pragma once
 
+#include <array>
+#include <cstdint>
 #include <unordered_map>
 #include <vector>
 #include <string>
 #include <string_view>
+#include <google/protobuf/message.h>
 #include <seastar/core/seastar.hh>
 #include <seastar/core/condition-variable.hh>
 #include <nghttp2/nghttp2.h>
@@ -56,6 +59,12 @@ class OtelProtocol : public IProtocol {
 		void handle_logs_batch(
 			const opentelemetry::proto::collector::logs::v1::ExportLogsServiceRequest& request);
 		void emit_json_record(std::string_view tag, const google::protobuf::Message& message);
+		enum class OtlpItemKind : uint8_t { Resource, Trace, Metric, Log };
+		bool prepare_json_payload(const google::protobuf::Message& message);
+		void emit_extracted_record(std::string_view tag,
+			const google::protobuf::Message* item,
+			const google::protobuf::Message* resource,
+			OtlpItemKind kind);
 		seastar::socket_address _addr;
 		seastar::lw_shared_ptr<Connection> _connection;
 		nghttp2_session* _session;
@@ -72,6 +81,7 @@ class OtelProtocol : public IProtocol {
 		// Temporary direct sink binding; OTLP pipeline stages will replace this.
 		ProtocolEngine::RecordSink _sink;
 		std::string _json_buffer;
+		std::array<std::string, 8> _field_values;
 };
 
 }

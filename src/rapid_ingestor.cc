@@ -27,6 +27,33 @@ seastar::future<RapidIngestor::RapidIngestorStats> get_all_stats(seastar::sharde
 }
 
 int main(int argc, char **argv){
+	if (argc >= 2 && std::string_view(argv[1]) == "validate-config") {
+		if (argc != 3) {
+			std::fprintf(stderr,
+				"usage: %s validate-config <config.json>\n", argv[0]);
+			return 2;
+		}
+		char program[] = "rapid_ingestor";
+		char* validate_argv[] = {program, nullptr};
+		seastar::app_template validate_app;
+		const seastar::sstring path = argv[2];
+		return validate_app.run_deprecated(1, validate_argv, [path] {
+			auto config = seastar::make_lw_shared<RapidIngestor::Config>(path);
+			return config->read().then([path] {
+				fmt::print("configuration valid: {} (schema_version=1)\n", path);
+				seastar::engine().exit(0);
+			}).handle_exception([path](std::exception_ptr error) {
+				try {
+					std::rethrow_exception(error);
+				} catch (const std::exception& e) {
+					fmt::print(stderr, "configuration invalid: {}\n", e.what());
+				} catch (...) {
+					fmt::print(stderr, "configuration invalid: non-standard exception\n");
+				}
+				seastar::engine().exit(2);
+			});
+		});
+	}
 	// Startup diagnostics must remain visible when stdout is redirected by a
 	// supervisor or the system-test harness.
 	std::setvbuf(stdout, nullptr, _IONBF, 0);

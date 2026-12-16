@@ -14,6 +14,7 @@ the [full configuration guide](../README.md) for field-by-field reference.
 | [07-credentials-and-spill.json](07-credentials-and-spill.json) | Environment-variable credential injection and the persistent on-disk spill queue. |
 | [08-internal-metrics-prometheus.json](08-internal-metrics-prometheus.json) | `internal_metrics` source paired with a `prometheus_exporter` sink. |
 | [09-legacy-array-format.json](09-legacy-array-format.json) | The legacy flat-array format, including a Unix-domain-socket source. |
+| [10-otlp-extracted-fields.json](10-otlp-extracted-fields.json) | OTLP item extraction, routing by `service.name`/`status`, and ClickHouse columns for selected fields. |
 
 None of these point at a specific benchmarking topology; see
 [/home/vsuraev/rapid_ingestor/benchmarking](/home/vsuraev/rapid_ingestor/benchmarking)
