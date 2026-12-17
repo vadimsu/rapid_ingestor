@@ -1,0 +1,2282 @@
+#include "rapid_ingestor_vrl.hh"
+
+#include <algorithm>
+#include <array>
+#include <charconv>
+#include <cmath>
+#include <cstring>
+#include <deque>
+#include <limits>
+
+#include <fmt/format.h>
+
+#include "nlohmann/json.hpp"
+
+namespace RapidIngestor::Vrl {
+
+char* Arena::allocate(size_t size) {
+	if (size > ARENA_BLOCK_BYTES) {
+		_large.emplace_back(new char[size]);
+		return _large.back().get();
+	}
+	if (_block >= _blocks.size() || _offset + size > ARENA_BLOCK_BYTES) {
+		if (_block < _blocks.size()) {
+			++_block;
+		}
+		if (_block == _blocks.size()) {
+			_blocks.emplace_back(new char[ARENA_BLOCK_BYTES]);
+		}
+		_offset = 0;
+	}
+	char* result = _blocks[_block].get() + _offset;
+	_offset += size;
+	return result;
+}
+
+std::string_view Arena::store(std::string_view value) {
+	if (value.empty()) {
+		return {};
+	}
+	char* target = allocate(value.size());
+	std::memcpy(target, value.data(), value.size());
+	return std::string_view(target, value.size());
+}
+
+namespace {
+
+constexpr uint32_t NONE = std::numeric_limits<uint32_t>::max();
+constexpr uint16_t MAX_DEPTH = 256;
+constexpr size_t FLOAT_TEXT_BYTES = 512;
+const char FALSE_BYTE = 0;
+const char TRUE_BYTE = 1;
+
+size_t formatFloatInto(char* buffer, size_t size, double value) {
+	auto [end, error] = std::to_chars(buffer, buffer + size, value,
+		std::chars_format::fixed);
+	if (error != std::errc()) {
+		buffer[0] = '0';
+		return 1;
+	}
+	return static_cast<size_t>(end - buffer);
+}
+
+void encodeBigEndian(uint64_t bits, char* out) {
+	bits = __builtin_bswap64(bits);
+	std::memcpy(out, &bits, sizeof(bits));
+}
+
+uint64_t floatBits(double value) {
+	uint64_t bits;
+	std::memcpy(&bits, &value, sizeof(bits));
+	return bits;
+}
+
+enum class Kind : uint8_t { Null, Boolean, Integer, Float, Bytes, Opaque };
+
+struct Value {
+	Kind kind = Kind::Null;
+	// Record type of an Opaque value (Map or Array), carried through unchanged.
+	MsgPackType opaque = MsgPackType::Map;
+	union {
+		bool boolean;
+		int64_t integer;
+		double real;
+	};
+	// Bytes payload or Opaque raw span. For an Integer or Float read from a
+	// record or a literal: its wire bytes, so storing it back needs no encoding.
+	std::string_view bytes;
+
+	Value() noexcept : integer(0) {}
+
+	// These write the result in place. On the evaluation path a value is
+	// never built as a temporary and then copied: copying a struct that was
+	// just written field by field defeats store-to-load forwarding.
+	void setNull() noexcept { kind = Kind::Null; }
+	void setBoolean(bool value) noexcept {
+		kind = Kind::Boolean;
+		boolean = value;
+	}
+	void setInteger(int64_t value) noexcept {
+		kind = Kind::Integer;
+		integer = value;
+		bytes = {};
+	}
+	void setBytes(std::string_view value) noexcept {
+		kind = Kind::Bytes;
+		bytes = value;
+	}
+
+	static Value ofBoolean(bool value) noexcept {
+		Value result;
+		result.kind = Kind::Boolean;
+		result.boolean = value;
+		return result;
+	}
+	static Value ofInteger(int64_t value) noexcept {
+		Value result;
+		result.kind = Kind::Integer;
+		result.integer = value;
+		return result;
+	}
+	static Value ofFloat(double value) noexcept {
+		Value result;
+		result.kind = Kind::Float;
+		result.real = std::isnan(value) ? 0.0 : value;
+		return result;
+	}
+	static Value ofBytes(std::string_view value) noexcept {
+		Value result;
+		result.kind = Kind::Bytes;
+		result.bytes = value;
+		return result;
+	}
+};
+
+bool isNumber(const Value& value) noexcept {
+	return value.kind == Kind::Integer || value.kind == Kind::Float;
+}
+
+double asDouble(const Value& value) noexcept {
+	return value.kind == Kind::Integer
+		? static_cast<double>(value.integer) : value.real;
+}
+
+inline void readElement(const MsgPackElement& element, Value& out) noexcept {
+	switch (element.type) {
+		case MsgPackType::String:
+			out.setBytes(element.val);
+			return;
+		case MsgPackType::Integer:
+			out.kind = Kind::Integer;
+			out.integer = element.val.empty() ? 0 : element.as_int();
+			out.bytes = element.val;
+			return;
+		case MsgPackType::Boolean:
+			out.setBoolean(!element.val.empty() && element.val[0] != 0);
+			return;
+		case MsgPackType::Float:
+			out.kind = Kind::Float;
+			out.real = element.as_float();
+			out.bytes = element.val;
+			return;
+		case MsgPackType::Null:
+			out.setNull();
+			return;
+		default:
+			out.kind = Kind::Opaque;
+			out.opaque = element.type;
+			out.bytes = element.val;
+			return;
+	}
+}
+
+inline Value fromElement(const MsgPackElement& element) noexcept {
+	Value result;
+	readElement(element, result);
+	return result;
+}
+
+// VRL compares integers and floats numerically; any other pair of different
+// types is unequal.
+bool looseEquals(const Value& left, const Value& right) noexcept {
+	if (isNumber(left) && isNumber(right) && left.kind != right.kind) {
+		return asDouble(left) == asDouble(right);
+	}
+	if (left.kind != right.kind) {
+		return false;
+	}
+	switch (left.kind) {
+		case Kind::Null: return true;
+		case Kind::Boolean: return left.boolean == right.boolean;
+		case Kind::Integer: return left.integer == right.integer;
+		case Kind::Float: return left.real == right.real;
+		case Kind::Bytes: return left.bytes == right.bytes;
+		case Kind::Opaque:
+			return left.opaque == right.opaque && left.bytes == right.bytes;
+	}
+	return false;
+}
+
+// False when the operands cannot be ordered (a runtime error in VRL).
+bool order(const Value& left, const Value& right, int& result) noexcept {
+	if (left.kind == Kind::Integer && right.kind == Kind::Integer) {
+		result = (left.integer > right.integer) - (left.integer < right.integer);
+		return true;
+	}
+	if (isNumber(left) && isNumber(right)) {
+		const double a = asDouble(left);
+		const double b = asDouble(right);
+		result = (a > b) - (a < b);
+		return true;
+	}
+	if (left.kind == Kind::Bytes && right.kind == Kind::Bytes) {
+		const int compared = left.bytes.compare(right.bytes);
+		result = (compared > 0) - (compared < 0);
+		return true;
+	}
+	return false;
+}
+
+char lowerAscii(char c) noexcept {
+	return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
+}
+
+char upperAscii(char c) noexcept {
+	return (c >= 'a' && c <= 'z') ? static_cast<char>(c - ('a' - 'A')) : c;
+}
+
+bool equalsFold(std::string_view left, std::string_view right) noexcept {
+	if (left.size() != right.size()) {
+		return false;
+	}
+	for (size_t i = 0; i < left.size(); ++i) {
+		if (lowerAscii(left[i]) != lowerAscii(right[i])) {
+			return false;
+		}
+	}
+	return true;
+}
+
+bool containsFold(std::string_view haystack, std::string_view needle) noexcept {
+	if (needle.size() > haystack.size()) {
+		return false;
+	}
+	for (size_t i = 0; i + needle.size() <= haystack.size(); ++i) {
+		if (equalsFold(haystack.substr(i, needle.size()), needle)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+bool parseInteger(std::string_view text, int64_t& out) noexcept {
+	if (!text.empty() && text.front() == '+') {
+		text.remove_prefix(1);
+		if (!text.empty() && text.front() == '-') {
+			return false;
+		}
+	}
+	if (text.empty()) {
+		return false;
+	}
+	auto [end, error] = std::from_chars(
+		text.data(), text.data() + text.size(), out);
+	return error == std::errc() && end == text.data() + text.size();
+}
+
+bool parseFloat(std::string_view text, double& out) noexcept {
+	if (!text.empty() && text.front() == '+') {
+		text.remove_prefix(1);
+		if (!text.empty() && text.front() == '-') {
+			return false;
+		}
+	}
+	if (text.empty()) {
+		return false;
+	}
+	auto [end, error] = std::from_chars(
+		text.data(), text.data() + text.size(), out);
+	return error == std::errc() && end == text.data() + text.size() &&
+		!std::isnan(out);
+}
+
+// Vector's string-to-boolean conversion.
+bool parseBoolean(std::string_view text, bool& out) noexcept {
+	static constexpr std::string_view truthy[] = {"true", "t", "yes", "y"};
+	static constexpr std::string_view falsy[] = {"false", "f", "no", "n"};
+	for (auto candidate : truthy) {
+		if (equalsFold(text, candidate)) {
+			out = true;
+			return true;
+		}
+	}
+	for (auto candidate : falsy) {
+		if (equalsFold(text, candidate)) {
+			out = false;
+			return true;
+		}
+	}
+	int64_t number = 0;
+	if (parseInteger(text, number)) {
+		out = number != 0;
+		return true;
+	}
+	return false;
+}
+
+enum class Op : uint8_t {
+	Literal,     // a: constant
+	Path,        // a: path
+	Exists,      // a: path
+	EqConst,     // a: top-level path, b: constant (`.field == literal`)
+	NeConst,     // a: top-level path, b: constant (`.field != literal`)
+	Not,         // a: operand
+	Eq, Ne, Lt, Le, Gt, Ge,
+	And, Or, Coalesce,
+	Add, Sub, Mul, Div,
+	Call,        // fn; arguments in lists[first, first + count)
+	Del,         // a: top-level path
+	Assign,      // a: path, b: value
+	Rename,      // a: destination path, b: source path (`.a = del(.b)`)
+	AssignRoot,  // lists[first, first + 2 * count): {key constant, value} pairs
+	If,          // a: predicate, b: consequent, c: alternative or NONE
+	Block,       // statements in lists[first, first + count)
+	Abort,
+};
+
+enum class StaticType : uint8_t { Unknown, Boolean, Other };
+
+enum class Fn : uint8_t {
+	Exists, Del,
+	ToInt, ToFloat, ToBool, ToString,
+	Int, Float, Bool, String,
+	IsNull, IsString, IsInteger, IsFloat, IsBoolean,
+	Downcase, Upcase,
+	Contains, StartsWith, EndsWith,
+	Length, Strlen,
+};
+
+struct FunctionDef {
+	std::string_view name;
+	Fn fn;
+	uint8_t required;
+	uint8_t arity;
+	std::array<std::string_view, 3> params;
+	StaticType type;
+};
+
+constexpr FunctionDef FUNCTIONS[] = {
+	{"exists", Fn::Exists, 1, 1, {"field"}, StaticType::Boolean},
+	{"del", Fn::Del, 1, 1, {"target"}, StaticType::Unknown},
+	{"to_int", Fn::ToInt, 1, 1, {"value"}, StaticType::Other},
+	{"to_float", Fn::ToFloat, 1, 1, {"value"}, StaticType::Other},
+	{"to_bool", Fn::ToBool, 1, 1, {"value"}, StaticType::Boolean},
+	{"to_string", Fn::ToString, 1, 1, {"value"}, StaticType::Other},
+	{"int", Fn::Int, 1, 1, {"value"}, StaticType::Other},
+	{"float", Fn::Float, 1, 1, {"value"}, StaticType::Other},
+	{"bool", Fn::Bool, 1, 1, {"value"}, StaticType::Boolean},
+	{"string", Fn::String, 1, 1, {"value"}, StaticType::Other},
+	{"is_null", Fn::IsNull, 1, 1, {"value"}, StaticType::Boolean},
+	{"is_string", Fn::IsString, 1, 1, {"value"}, StaticType::Boolean},
+	{"is_integer", Fn::IsInteger, 1, 1, {"value"}, StaticType::Boolean},
+	{"is_float", Fn::IsFloat, 1, 1, {"value"}, StaticType::Boolean},
+	{"is_boolean", Fn::IsBoolean, 1, 1, {"value"}, StaticType::Boolean},
+	{"downcase", Fn::Downcase, 1, 1, {"value"}, StaticType::Other},
+	{"upcase", Fn::Upcase, 1, 1, {"value"}, StaticType::Other},
+	{"contains", Fn::Contains, 2, 3,
+		{"value", "substring", "case_sensitive"}, StaticType::Boolean},
+	{"starts_with", Fn::StartsWith, 2, 3,
+		{"value", "substring", "case_sensitive"}, StaticType::Boolean},
+	{"ends_with", Fn::EndsWith, 2, 3,
+		{"value", "substring", "case_sensitive"}, StaticType::Boolean},
+	{"length", Fn::Length, 1, 1, {"value"}, StaticType::Other},
+	{"strlen", Fn::Strlen, 1, 1, {"value"}, StaticType::Other},
+};
+
+const FunctionDef* findFunction(std::string_view name) noexcept {
+	for (const auto& candidate : FUNCTIONS) {
+		if (candidate.name == name) {
+			return &candidate;
+		}
+	}
+	return nullptr;
+}
+
+struct Node {
+	Op op = Op::Literal;
+	Fn fn = Fn::Exists;
+	StaticType type = StaticType::Unknown;
+	uint16_t height = 1;
+	uint32_t a = NONE;
+	uint32_t b = NONE;
+	uint32_t c = NONE;
+	uint32_t first = 0;
+	uint32_t count = 0;
+};
+
+struct PathRef {
+	PathRef(std::vector<std::string> parts)
+		: segments(std::move(parts)),
+		  key(segments.empty() ? std::string_view() : segments.front()) {}
+	PathRef(PathRef&&) noexcept = default;
+	PathRef(const PathRef&) = delete;
+
+	std::vector<std::string> segments;
+	// The top-level field name, segments[0]. Moving a PathRef moves the
+	// vector's buffer, not the strings in it, so the view stays valid.
+	std::string_view key;
+	// Index where the top-level field was last found. Records from one source
+	// usually share a layout, so this turns the lookup into a single compare.
+	mutable uint8_t hint = 0;
+};
+
+// Field names and short values are compared constantly; doing it inline
+// avoids a library call per comparison.
+__attribute__((always_inline)) inline bool sameBytes(
+	std::string_view left, std::string_view right) noexcept {
+	const size_t size = left.size();
+	if (size != right.size()) {
+		return false;
+	}
+	const char* a = left.data();
+	const char* b = right.data();
+	auto word = [](const char* p) {
+		uint64_t value;
+		std::memcpy(&value, p, sizeof(value));
+		return value;
+	};
+	auto half = [](const char* p) {
+		uint32_t value;
+		std::memcpy(&value, p, sizeof(value));
+		return value;
+	};
+	if (size >= 8) {
+		for (size_t i = 0; i + 8 <= size; i += 8) {
+			if (word(a + i) != word(b + i)) {
+				return false;
+			}
+		}
+		return word(a + size - 8) == word(b + size - 8);
+	}
+	if (size >= 4) {
+		return half(a) == half(b) && half(a + size - 4) == half(b + size - 4);
+	}
+	for (size_t i = 0; i < size; ++i) {
+		if (a[i] != b[i]) {
+			return false;
+		}
+	}
+	return true;
+}
+
+} // namespace
+
+struct Program::Impl {
+	std::vector<Node> nodes;
+	std::vector<uint32_t> lists;
+	std::vector<Value> constants;
+	std::vector<PathRef> paths;
+	// Backing storage for constants and object keys; element addresses are
+	// stable, and views into it are handed out to records.
+	std::deque<std::string> strings;
+	uint32_t root = NONE;
+	bool read_only = false;
+	mutable const char* error = nullptr;
+
+	uint16_t heightOf(uint32_t index) const {
+		return index == NONE ? 0 : nodes[index].height;
+	}
+
+	uint32_t add(Node node, uint16_t child_height) {
+		if (child_height >= MAX_DEPTH) {
+			throw CompileError("VRL error: expression is nested too deeply");
+		}
+		node.height = static_cast<uint16_t>(child_height + 1);
+		nodes.push_back(node);
+		return static_cast<uint32_t>(nodes.size() - 1);
+	}
+
+	std::string_view intern(std::string value) {
+		strings.push_back(std::move(value));
+		return strings.back();
+	}
+
+	uint32_t constant(Value value) {
+		constants.push_back(value);
+		return static_cast<uint32_t>(constants.size() - 1);
+	}
+
+	uint32_t literal(Value value) {
+		if (isNumber(value)) {
+			std::string wire(sizeof(uint64_t), '\0');
+			encodeBigEndian(value.kind == Kind::Integer
+				? static_cast<uint64_t>(value.integer)
+				: floatBits(value.real), wire.data());
+			value.bytes = intern(std::move(wire));
+		}
+		Node node;
+		node.op = Op::Literal;
+		node.a = constant(value);
+		node.type = value.kind == Kind::Boolean
+			? StaticType::Boolean : StaticType::Other;
+		return add(node, 0);
+	}
+
+	uint32_t literalString(std::string value) {
+		return literal(Value::ofBytes(intern(std::move(value))));
+	}
+
+	uint32_t path(std::vector<std::string> segments) {
+		paths.emplace_back(std::move(segments));
+		return static_cast<uint32_t>(paths.size() - 1);
+	}
+
+	uint32_t pathValue(uint32_t path_index) {
+		Node node;
+		node.op = Op::Path;
+		node.a = path_index;
+		return add(node, 0);
+	}
+
+	uint32_t negate(uint32_t operand) {
+		Node node;
+		node.op = Op::Not;
+		node.a = operand;
+		node.type = StaticType::Boolean;
+		return add(node, heightOf(operand));
+	}
+
+	// The path of a node that reads a top-level field, or NONE.
+	uint32_t topLevelPath(uint32_t index) const {
+		const Node& node = nodes[index];
+		return node.op == Op::Path && paths[node.a].segments.size() == 1
+			? node.a : NONE;
+	}
+
+	uint32_t binary(Op op, uint32_t left, uint32_t right) {
+		Node node;
+		if (op == Op::Eq || op == Op::Ne) {
+			// Comparing a field with a literal is by far the most common
+			// predicate; it gets a node that needs no intermediate values.
+			uint32_t field = topLevelPath(left);
+			uint32_t literal = right;
+			if (field == NONE) {
+				field = topLevelPath(right);
+				literal = left;
+			}
+			if (field != NONE && nodes[literal].op == Op::Literal) {
+				node.op = op == Op::Eq ? Op::EqConst : Op::NeConst;
+				node.a = field;
+				node.b = nodes[literal].a;
+				node.type = StaticType::Boolean;
+				return add(node, 0);
+			}
+		}
+		node.op = op;
+		node.a = left;
+		node.b = right;
+		const auto left_type = nodes[left].type;
+		const auto right_type = nodes[right].type;
+		switch (op) {
+			case Op::Eq: case Op::Ne: case Op::Lt: case Op::Le:
+			case Op::Gt: case Op::Ge: case Op::And:
+				node.type = StaticType::Boolean;
+				break;
+			case Op::Or: case Op::Coalesce:
+				node.type = left_type == right_type
+					? left_type : StaticType::Unknown;
+				break;
+			default:
+				node.type = StaticType::Other;
+		}
+		return add(node, std::max(heightOf(left), heightOf(right)));
+	}
+
+	uint32_t exists(uint32_t path_index) {
+		Node node;
+		node.op = Op::Exists;
+		node.a = path_index;
+		node.type = StaticType::Boolean;
+		return add(node, 0);
+	}
+
+	uint32_t del(uint32_t path_index) {
+		Node node;
+		node.op = Op::Del;
+		node.a = path_index;
+		return add(node, 0);
+	}
+};
+
+namespace {
+
+[[noreturn]] void failAt(std::string_view source, size_t offset,
+	const std::string& message) {
+	size_t line = 1;
+	size_t column = 1;
+	for (size_t i = 0; i < offset && i < source.size(); ++i) {
+		if (source[i] == '\n') {
+			++line;
+			column = 1;
+		} else {
+			++column;
+		}
+	}
+	throw CompileError(fmt::format(
+		"VRL error at line {}, column {}: {}", line, column, message));
+}
+
+enum class Tok : uint8_t {
+	End, Newline, Semicolon,
+	Path, String, Integer, Float, Identifier, Call,
+	True, False, Null, If, Else, Abort,
+	LParen, RParen, LBrace, RBrace, Comma, Colon, Bang, Assign,
+	Eq, Ne, Lt, Le, Gt, Ge, And, Or, Coalesce,
+	Plus, Minus, Star, Slash,
+};
+
+struct Token {
+	Tok type = Tok::End;
+	size_t offset = 0;
+	std::string text;
+	std::vector<std::string> segments;
+	uint64_t magnitude = 0;
+	double real = 0.0;
+};
+
+class Lexer {
+public:
+	explicit Lexer(std::string_view source) : _source(source) {}
+
+	std::vector<Token> run() {
+		std::vector<Token> tokens;
+		while (_pos < _source.size()) {
+			const char c = _source[_pos];
+			if (c == ' ' || c == '\t' || c == '\r') {
+				++_pos;
+				continue;
+			}
+			if (c == '#') {
+				while (_pos < _source.size() && _source[_pos] != '\n') {
+					++_pos;
+				}
+				continue;
+			}
+			Token token;
+			token.offset = _pos;
+			if (c == '\n') {
+				token.type = Tok::Newline;
+				++_pos;
+			} else if (c == '.') {
+				path(token);
+			} else if (c == '"') {
+				token.type = Tok::String;
+				token.text = quoted();
+			} else if (isDigit(c)) {
+				number(token);
+			} else if ((c == 's' || c == 'r' || c == 't') && peek(1) == '\'') {
+				if (c == 'r') {
+					fail("regular expression literals are not supported");
+				}
+				if (c == 't') {
+					fail("timestamp literals are not supported");
+				}
+				++_pos;
+				token.type = Tok::String;
+				token.text = raw();
+			} else if (isIdentifierStart(c)) {
+				identifier(token);
+			} else {
+				punctuation(token);
+			}
+			tokens.push_back(std::move(token));
+		}
+		Token end;
+		end.offset = _source.size();
+		tokens.push_back(std::move(end));
+		return tokens;
+	}
+
+private:
+	std::string_view _source;
+	size_t _pos = 0;
+
+	static bool isDigit(char c) noexcept { return c >= '0' && c <= '9'; }
+	static bool isIdentifierStart(char c) noexcept {
+		return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+	}
+	static bool isIdentifierChar(char c) noexcept {
+		return isIdentifierStart(c) || isDigit(c);
+	}
+	static bool isFieldChar(char c) noexcept {
+		return isIdentifierChar(c) || c == '@';
+	}
+
+	char peek(size_t ahead = 0) const noexcept {
+		return _pos + ahead < _source.size() ? _source[_pos + ahead] : '\0';
+	}
+
+	[[noreturn]] void fail(const std::string& message) const {
+		failAt(_source, _pos, message);
+	}
+
+	void path(Token& token) {
+		token.type = Tok::Path;
+		while (peek() == '.' && (isFieldChar(peek(1)) || peek(1) == '"')) {
+			++_pos;
+			if (peek() == '"') {
+				auto segment = quoted();
+				if (segment.empty()) {
+					fail("path segments must not be empty");
+				}
+				token.segments.push_back(std::move(segment));
+				continue;
+			}
+			const size_t start = _pos;
+			while (isFieldChar(peek())) {
+				++_pos;
+			}
+			token.segments.emplace_back(_source.substr(start, _pos - start));
+		}
+		if (token.segments.empty()) {
+			++_pos;
+		}
+		if (peek() == '[') {
+			fail("array index paths are not supported");
+		}
+	}
+
+	std::string quoted() {
+		std::string result;
+		++_pos;
+		for (;;) {
+			if (_pos >= _source.size()) {
+				fail("unterminated string literal");
+			}
+			const char c = _source[_pos++];
+			if (c == '"') {
+				return result;
+			}
+			if (c == '{' && peek() == '{') {
+				--_pos;
+				fail("string templates are not supported; write a literal "
+					"brace as \\{");
+			}
+			if (c != '\\') {
+				result.push_back(c);
+				continue;
+			}
+			if (_pos >= _source.size()) {
+				fail("unterminated string literal");
+			}
+			switch (_source[_pos++]) {
+				case 'n': result.push_back('\n'); break;
+				case 'r': result.push_back('\r'); break;
+				case 't': result.push_back('\t'); break;
+				case '0': result.push_back('\0'); break;
+				case '"': result.push_back('"'); break;
+				case '\'': result.push_back('\''); break;
+				case '\\': result.push_back('\\'); break;
+				case '{': result.push_back('{'); break;
+				default:
+					--_pos;
+					fail("invalid escape sequence in string literal");
+			}
+		}
+	}
+
+	std::string raw() {
+		std::string result;
+		++_pos;
+		for (;;) {
+			if (_pos >= _source.size()) {
+				fail("unterminated raw string literal");
+			}
+			const char c = _source[_pos++];
+			if (c == '\'') {
+				return result;
+			}
+			if (c == '\\' && peek() == '\'') {
+				result.push_back('\'');
+				++_pos;
+				continue;
+			}
+			result.push_back(c);
+		}
+	}
+
+	void digits(std::string& text) {
+		while (isDigit(peek()) || peek() == '_') {
+			if (peek() != '_') {
+				text.push_back(peek());
+			}
+			++_pos;
+		}
+	}
+
+	void number(Token& token) {
+		std::string text;
+		digits(text);
+		bool is_float = false;
+		if (peek() == '.' && isDigit(peek(1))) {
+			is_float = true;
+			text.push_back('.');
+			++_pos;
+			digits(text);
+			const bool signed_exponent =
+				(peek(1) == '+' || peek(1) == '-') && isDigit(peek(2));
+			if ((peek() == 'e' || peek() == 'E') &&
+				(isDigit(peek(1)) || signed_exponent)) {
+				text.push_back('e');
+				++_pos;
+				if (signed_exponent) {
+					text.push_back(peek());
+					++_pos;
+				}
+				digits(text);
+			}
+		}
+		const char* begin = text.data();
+		const char* end = begin + text.size();
+		if (is_float) {
+			token.type = Tok::Float;
+			auto [parsed, error] = std::from_chars(begin, end, token.real);
+			if (error != std::errc() || parsed != end) {
+				failAt(_source, token.offset, "invalid float literal");
+			}
+			return;
+		}
+		token.type = Tok::Integer;
+		auto [parsed, error] = std::from_chars(begin, end, token.magnitude);
+		if (error != std::errc() || parsed != end) {
+			failAt(_source, token.offset, "integer literal is out of range");
+		}
+	}
+
+	void identifier(Token& token) {
+		const size_t start = _pos;
+		while (isIdentifierChar(peek())) {
+			++_pos;
+		}
+		token.text = std::string(_source.substr(start, _pos - start));
+		if (token.text == "true") {
+			token.type = Tok::True;
+		} else if (token.text == "false") {
+			token.type = Tok::False;
+		} else if (token.text == "null") {
+			token.type = Tok::Null;
+		} else if (token.text == "if") {
+			token.type = Tok::If;
+		} else if (token.text == "else") {
+			token.type = Tok::Else;
+		} else if (token.text == "abort") {
+			token.type = Tok::Abort;
+		} else if (peek() == '(' || (peek() == '!' && peek(1) == '(')) {
+			token.type = Tok::Call;
+		} else {
+			token.type = Tok::Identifier;
+		}
+	}
+
+	void punctuation(Token& token) {
+		const char c = _source[_pos];
+		const char following = peek(1);
+		auto one = [&](Tok type) {
+			token.type = type;
+			++_pos;
+		};
+		auto two = [&](Tok type) {
+			token.type = type;
+			_pos += 2;
+		};
+		switch (c) {
+			case '=': following == '=' ? two(Tok::Eq) : one(Tok::Assign); return;
+			case '!': following == '=' ? two(Tok::Ne) : one(Tok::Bang); return;
+			case '<': following == '=' ? two(Tok::Le) : one(Tok::Lt); return;
+			case '>': following == '=' ? two(Tok::Ge) : one(Tok::Gt); return;
+			case '&':
+				if (following != '&') {
+					fail("unexpected '&'");
+				}
+				two(Tok::And);
+				return;
+			case '|':
+				if (following != '|') {
+					fail("object merging ('|' and '|=') is not supported");
+				}
+				two(Tok::Or);
+				return;
+			case '?':
+				if (following != '?') {
+					fail("unexpected '?'");
+				}
+				two(Tok::Coalesce);
+				return;
+			case '+': one(Tok::Plus); return;
+			case '-': one(Tok::Minus); return;
+			case '*': one(Tok::Star); return;
+			case '/': one(Tok::Slash); return;
+			case '(': one(Tok::LParen); return;
+			case ')': one(Tok::RParen); return;
+			case '{': one(Tok::LBrace); return;
+			case '}': one(Tok::RBrace); return;
+			case ',': one(Tok::Comma); return;
+			case ':': one(Tok::Colon); return;
+			case ';': one(Tok::Semicolon); return;
+			case '[': fail("array literals are not supported");
+			case '%': fail("metadata paths are not supported");
+			default:
+				fail(fmt::format("unexpected character '{}'", c));
+		}
+	}
+};
+
+class Parser {
+public:
+	Parser(std::string_view source, Program::Impl& out)
+		: _source(source), _tokens(Lexer(source).run()), _out(out) {}
+
+	uint32_t program() {
+		return statements(Tok::End);
+	}
+
+private:
+	std::string_view _source;
+	std::vector<Token> _tokens;
+	Program::Impl& _out;
+	size_t _pos = 0;
+	uint16_t _depth = 0;
+
+	struct DepthGuard {
+		Parser& parser;
+		explicit DepthGuard(Parser& p) : parser(p) {
+			if (++parser._depth > MAX_DEPTH) {
+				parser.fail(parser.peek(), "expression is nested too deeply");
+			}
+		}
+		~DepthGuard() { --parser._depth; }
+	};
+
+	const Token& peek(size_t ahead = 0) const {
+		return _tokens[std::min(_pos + ahead, _tokens.size() - 1)];
+	}
+
+	const Token& next() {
+		const Token& token = _tokens[_pos];
+		if (_pos + 1 < _tokens.size()) {
+			++_pos;
+		}
+		return token;
+	}
+
+	bool accept(Tok type) {
+		if (peek().type != type) {
+			return false;
+		}
+		next();
+		return true;
+	}
+
+	[[noreturn]] void fail(const Token& token, const std::string& message) const {
+		failAt(_source, token.offset, message);
+	}
+
+	void expect(Tok type, const char* what) {
+		if (!accept(type)) {
+			fail(peek(), fmt::format("expected {}", what));
+		}
+	}
+
+	void skipNewlines() {
+		while (peek().type == Tok::Newline) {
+			next();
+		}
+	}
+
+	bool separator() {
+		if (accept(Tok::Semicolon)) {
+			skipNewlines();
+			return true;
+		}
+		if (peek().type != Tok::Newline) {
+			return false;
+		}
+		skipNewlines();
+		return true;
+	}
+
+	uint32_t statements(Tok terminator) {
+		std::vector<uint32_t> items;
+		skipNewlines();
+		while (peek().type != terminator) {
+			items.push_back(expression());
+			if (peek().type == terminator) {
+				break;
+			}
+			if (!separator()) {
+				fail(peek(), "expected the end of the expression");
+			}
+		}
+		if (items.empty()) {
+			fail(peek(), "expected an expression");
+		}
+		if (items.size() == 1) {
+			return items.front();
+		}
+		Node node;
+		node.op = Op::Block;
+		node.first = static_cast<uint32_t>(_out.lists.size());
+		node.count = static_cast<uint32_t>(items.size());
+		node.type = _out.nodes[items.back()].type;
+		uint16_t height = 0;
+		for (auto item : items) {
+			_out.lists.push_back(item);
+			height = std::max(height, _out.heightOf(item));
+		}
+		return _out.add(node, height);
+	}
+
+	uint32_t block() {
+		DepthGuard guard(*this);
+		expect(Tok::LBrace, "'{'");
+		const auto result = statements(Tok::RBrace);
+		expect(Tok::RBrace, "'}'");
+		return result;
+	}
+
+	// True when the '{' at the current position opens an object literal
+	// rather than a block.
+	bool atObject() const {
+		size_t ahead = 1;
+		while (peek(ahead).type == Tok::Newline) {
+			++ahead;
+		}
+		return peek(ahead).type == Tok::RBrace ||
+			(peek(ahead).type == Tok::String &&
+				peek(ahead + 1).type == Tok::Colon);
+	}
+
+	uint32_t expression() {
+		DepthGuard guard(*this);
+		switch (peek().type) {
+			case Tok::If:
+				return conditional();
+			case Tok::Abort: {
+				next();
+				if (peek().type == Tok::String) {
+					next();
+				}
+				Node node;
+				node.op = Op::Abort;
+				return _out.add(node, 0);
+			}
+			case Tok::Path:
+				if (peek(1).type == Tok::Assign) {
+					return assignment();
+				}
+				if (peek(1).type == Tok::Comma) {
+					fail(peek(1), "error-capturing assignment "
+						"(`.ok, err = ...`) is not supported");
+				}
+				break;
+			case Tok::Identifier:
+				if (peek(1).type == Tok::Assign || peek(1).type == Tok::Comma) {
+					fail(peek(), "local variables are not supported");
+				}
+				break;
+			default:
+				break;
+		}
+		return coalesce();
+	}
+
+	uint32_t conditional() {
+		next();
+		const auto predicate = coalesce();
+		skipNewlines();
+		const auto consequent = block();
+		uint32_t alternative = NONE;
+		if (accept(Tok::Else)) {
+			skipNewlines();
+			alternative = peek().type == Tok::If ? conditional() : block();
+		}
+		Node node;
+		node.op = Op::If;
+		node.a = predicate;
+		node.b = consequent;
+		node.c = alternative;
+		return _out.add(node, std::max({_out.heightOf(predicate),
+			_out.heightOf(consequent), _out.heightOf(alternative)}));
+	}
+
+	uint32_t assignment() {
+		const Token target = next();
+		next();
+		skipNewlines();
+		if (_out.read_only) {
+			fail(target, "conditions cannot modify the event");
+		}
+		if (target.segments.empty()) {
+			if (peek().type != Tok::LBrace || !atObject()) {
+				fail(peek(), "only an object literal can be assigned to the "
+					"event root");
+			}
+			return rootObject();
+		}
+		if (target.segments.size() != 1) {
+			fail(target, "assigning to nested paths is not supported");
+		}
+		const auto value = expression();
+		const Node& produced = _out.nodes[value];
+		Node node;
+		node.a = _out.path(target.segments);
+		if (produced.op == Op::Del) {
+			node.op = Op::Rename;
+			node.b = produced.a;
+			return _out.add(node, 0);
+		}
+		node.op = Op::Assign;
+		node.b = value;
+		node.type = produced.type;
+		return _out.add(node, _out.heightOf(value));
+	}
+
+	uint32_t rootObject() {
+		const Token& open = next();
+		skipNewlines();
+		std::vector<std::pair<std::string, uint32_t>> entries;
+		while (peek().type != Tok::RBrace) {
+			if (peek().type != Tok::String) {
+				fail(peek(), "expected a string object key");
+			}
+			std::string key = next().text;
+			if (key.empty()) {
+				fail(peek(), "object keys must not be empty");
+			}
+			expect(Tok::Colon, "':'");
+			const auto value = coalesce();
+			auto existing = std::find_if(entries.begin(), entries.end(),
+				[&](const auto& entry) { return entry.first == key; });
+			if (existing != entries.end()) {
+				existing->second = value;
+			} else {
+				entries.emplace_back(std::move(key), value);
+			}
+			skipNewlines();
+			if (!accept(Tok::Comma)) {
+				break;
+			}
+			skipNewlines();
+		}
+		expect(Tok::RBrace, "'}'");
+		if (entries.size() > MAX_FIELDS_PER_LOG) {
+			fail(open, fmt::format(
+				"an event can hold at most {} fields", MAX_FIELDS_PER_LOG));
+		}
+		Node node;
+		node.op = Op::AssignRoot;
+		node.first = static_cast<uint32_t>(_out.lists.size());
+		node.count = static_cast<uint32_t>(entries.size());
+		uint16_t height = 0;
+		for (auto& [key, value] : entries) {
+			_out.lists.push_back(_out.constant(
+				Value::ofBytes(_out.intern(std::move(key)))));
+			_out.lists.push_back(value);
+			height = std::max(height, _out.heightOf(value));
+		}
+		return _out.add(node, height);
+	}
+
+	template <typename Next, typename Match>
+	uint32_t leftAssociative(Next operand, Match match) {
+		auto left = operand();
+		for (;;) {
+			Op op;
+			if (!match(peek().type, op)) {
+				return left;
+			}
+			next();
+			skipNewlines();
+			left = _out.binary(op, left, operand());
+		}
+	}
+
+	uint32_t coalesce() {
+		return leftAssociative([this] { return logical(); },
+			[](Tok type, Op& op) {
+				op = Op::Coalesce;
+				return type == Tok::Coalesce;
+			});
+	}
+
+	// `&&` and `||` share one precedence level in VRL and associate left.
+	uint32_t logical() {
+		return leftAssociative([this] { return equality(); },
+			[](Tok type, Op& op) {
+				op = type == Tok::And ? Op::And : Op::Or;
+				return type == Tok::And || type == Tok::Or;
+			});
+	}
+
+	uint32_t equality() {
+		return leftAssociative([this] { return comparison(); },
+			[](Tok type, Op& op) {
+				op = type == Tok::Eq ? Op::Eq : Op::Ne;
+				return type == Tok::Eq || type == Tok::Ne;
+			});
+	}
+
+	uint32_t comparison() {
+		return leftAssociative([this] { return additive(); },
+			[](Tok type, Op& op) {
+				switch (type) {
+					case Tok::Lt: op = Op::Lt; return true;
+					case Tok::Le: op = Op::Le; return true;
+					case Tok::Gt: op = Op::Gt; return true;
+					case Tok::Ge: op = Op::Ge; return true;
+					default: return false;
+				}
+			});
+	}
+
+	uint32_t additive() {
+		return leftAssociative([this] { return multiplicative(); },
+			[](Tok type, Op& op) {
+				op = type == Tok::Plus ? Op::Add : Op::Sub;
+				return type == Tok::Plus || type == Tok::Minus;
+			});
+	}
+
+	uint32_t multiplicative() {
+		return leftAssociative([this] { return unary(); },
+			[](Tok type, Op& op) {
+				op = type == Tok::Star ? Op::Mul : Op::Div;
+				return type == Tok::Star || type == Tok::Slash;
+			});
+	}
+
+	uint32_t unary() {
+		DepthGuard guard(*this);
+		if (accept(Tok::Bang)) {
+			return _out.negate(unary());
+		}
+		return term();
+	}
+
+	uint32_t integerLiteral(const Token& token, bool negative) {
+		const uint64_t limit =
+			static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+		if (token.magnitude > limit + (negative ? 1 : 0)) {
+			fail(token, "integer literal is out of range");
+		}
+		const auto value = negative
+			? static_cast<int64_t>(0 - token.magnitude)
+			: static_cast<int64_t>(token.magnitude);
+		return _out.literal(Value::ofInteger(value));
+	}
+
+	uint32_t term() {
+		const Token& token = peek();
+		switch (token.type) {
+			case Tok::String:
+				return _out.literalString(next().text);
+			case Tok::Integer:
+				return integerLiteral(next(), false);
+			case Tok::Float:
+				return _out.literal(Value::ofFloat(next().real));
+			case Tok::Minus: {
+				next();
+				if (peek().type == Tok::Integer) {
+					return integerLiteral(next(), true);
+				}
+				if (peek().type == Tok::Float) {
+					return _out.literal(Value::ofFloat(-next().real));
+				}
+				fail(token, "unary minus is only supported on numeric literals");
+			}
+			case Tok::True:
+				next();
+				return _out.literal(Value::ofBoolean(true));
+			case Tok::False:
+				next();
+				return _out.literal(Value::ofBoolean(false));
+			case Tok::Null:
+				next();
+				return _out.literal(Value());
+			case Tok::LParen: {
+				next();
+				skipNewlines();
+				const auto inner = expression();
+				skipNewlines();
+				expect(Tok::RParen, "')'");
+				return inner;
+			}
+			case Tok::LBrace:
+				if (atObject()) {
+					fail(token, "object literals are only supported when "
+						"assigned to the event root (`. = { ... }`)");
+				}
+				return block();
+			case Tok::Path:
+				if (token.segments.empty()) {
+					fail(token, "reading the whole event (`.`) is not supported");
+				}
+				return _out.pathValue(_out.path(next().segments));
+			case Tok::Call:
+				return call();
+			case Tok::Identifier:
+				fail(token, fmt::format("unknown identifier '{}' (local "
+					"variables are not supported)", token.text));
+			default:
+				fail(token, "expected an expression");
+		}
+	}
+
+	uint32_t call() {
+		const Token name = next();
+		accept(Tok::Bang);
+		expect(Tok::LParen, "'('");
+		const FunctionDef* function = findFunction(name.text);
+		if (!function) {
+			fail(name, fmt::format(
+				"function '{}' is not supported", name.text));
+		}
+		skipNewlines();
+		if (function->fn == Fn::Exists || function->fn == Fn::Del) {
+			const Token target = peek();
+			if (target.type != Tok::Path || target.segments.empty()) {
+				fail(target, fmt::format(
+					"{} requires a field path", function->name));
+			}
+			if (function->fn == Fn::Del) {
+				if (_out.read_only) {
+					fail(name, "conditions cannot modify the event");
+				}
+				if (target.segments.size() != 1) {
+					fail(target, "deleting nested paths is not supported");
+				}
+			}
+			next();
+			skipNewlines();
+			expect(Tok::RParen, "')'");
+			const auto path = _out.path(target.segments);
+			return function->fn == Fn::Exists
+				? _out.exists(path) : _out.del(path);
+		}
+
+		std::array<uint32_t, 3> slots;
+		slots.fill(NONE);
+		size_t positional = 0;
+		while (peek().type != Tok::RParen) {
+			size_t slot = positional;
+			if (peek().type == Tok::Identifier && peek(1).type == Tok::Colon) {
+				const Token& label = peek();
+				slot = function->arity;
+				for (size_t i = 0; i < function->arity; ++i) {
+					if (function->params[i] == label.text) {
+						slot = i;
+					}
+				}
+				if (slot == function->arity) {
+					fail(label, fmt::format("{} has no argument '{}'",
+						function->name, label.text));
+				}
+				next();
+				next();
+			} else if (positional++ >= function->arity) {
+				fail(peek(), fmt::format(
+					"too many arguments for {}", function->name));
+			}
+			if (slots[slot] != NONE) {
+				fail(peek(), fmt::format("argument '{}' of {} is given twice",
+					function->params[slot], function->name));
+			}
+			slots[slot] = coalesce();
+			skipNewlines();
+			if (!accept(Tok::Comma)) {
+				break;
+			}
+			skipNewlines();
+		}
+		expect(Tok::RParen, "')'");
+
+		uint32_t count = 0;
+		for (uint32_t i = 0; i < function->arity; ++i) {
+			if (slots[i] == NONE) {
+				continue;
+			}
+			if (count != i) {
+				break;
+			}
+			++count;
+		}
+		const bool has_gap = std::count_if(slots.begin(), slots.end(),
+			[](uint32_t slot) { return slot != NONE; }) != count;
+		if (count < function->required || has_gap) {
+			fail(name, fmt::format("{} is missing argument '{}'",
+				function->name, function->params[count]));
+		}
+		Node node;
+		node.op = Op::Call;
+		node.fn = function->fn;
+		node.type = function->type;
+		node.first = static_cast<uint32_t>(_out.lists.size());
+		node.count = count;
+		uint16_t height = 0;
+		for (uint32_t i = 0; i < count; ++i) {
+			_out.lists.push_back(slots[i]);
+			height = std::max(height, _out.heightOf(slots[i]));
+		}
+		return _out.add(node, height);
+	}
+};
+
+// Builds the declarative predicate form onto the same node graph the VRL
+// parser produces.
+class PredicateBuilder {
+public:
+	explicit PredicateBuilder(Program::Impl& out) : _out(out) {}
+
+	uint32_t build(const nlohmann::json& predicate, size_t depth = 0) {
+		if (!predicate.is_object()) {
+			throw CompileError("condition must be an object");
+		}
+		if (depth > 32) {
+			throw CompileError("condition is nested too deeply");
+		}
+		std::string field;
+		auto field_it = predicate.find("field");
+		if (field_it != predicate.end()) {
+			if (!field_it->is_string() ||
+				field_it->get_ref<const std::string&>().empty()) {
+				throw CompileError(
+					"condition field must be a non-empty string");
+			}
+			field = field_it->get<std::string>();
+		}
+
+		uint32_t result = NONE;
+		bool field_used = false;
+		auto conjoin = [&](uint32_t term) {
+			result = result == NONE
+				? term : _out.binary(Op::And, result, term);
+		};
+		auto requireField = [&](const std::string& key) {
+			if (field.empty()) {
+				throw CompileError(fmt::format(
+					"condition '{}' requires a field", key));
+			}
+			field_used = true;
+			return _out.path({field});
+		};
+
+		for (const auto& [key, value] : predicate.items()) {
+			Op op;
+			if (key == "field") {
+				continue;
+			}
+			if (key == "all" || key == "any") {
+				if (!value.is_array() || value.empty()) {
+					throw CompileError(fmt::format(
+						"condition '{}' must be a non-empty array", key));
+				}
+				uint32_t group = NONE;
+				for (const auto& item : value) {
+					const auto term = build(item, depth + 1);
+					group = group == NONE ? term : _out.binary(
+						key == "all" ? Op::And : Op::Or, group, term);
+				}
+				conjoin(group);
+			} else if (key == "not") {
+				conjoin(_out.negate(build(value, depth + 1)));
+			} else if (key == "exists") {
+				if (!value.is_boolean()) {
+					throw CompileError("condition 'exists' must be a boolean");
+				}
+				const auto exists = _out.exists(requireField(key));
+				conjoin(value.get<bool>() ? exists : _out.negate(exists));
+			} else if (comparison(key, op)) {
+				const bool ordering = op != Op::Eq && op != Op::Ne;
+				const auto compared = _out.binary(op,
+					_out.pathValue(requireField(key)),
+					literal(key, value, ordering));
+				// Ordering a field against a value of another type is an
+				// error in VRL; a declarative predicate just does not match.
+				conjoin(ordering ? _out.binary(Op::Coalesce, compared,
+					_out.literal(Value::ofBoolean(false))) : compared);
+			} else {
+				throw CompileError(fmt::format(
+					"unknown condition key '{}'", key));
+			}
+		}
+		if (!field.empty() && !field_used) {
+			throw CompileError(fmt::format(
+				"condition on field '{}' has no operator", field));
+		}
+		if (result == NONE) {
+			throw CompileError("condition is empty");
+		}
+		return result;
+	}
+
+private:
+	Program::Impl& _out;
+
+	static bool comparison(const std::string& key, Op& op) {
+		static constexpr std::pair<std::string_view, Op> operators[] = {
+			{"equals", Op::Eq}, {"not_equals", Op::Ne},
+			{"greater_than", Op::Gt}, {"greater_or_equal", Op::Ge},
+			{"less_than", Op::Lt}, {"less_or_equal", Op::Le}};
+		for (const auto& [name, candidate] : operators) {
+			if (name == key) {
+				op = candidate;
+				return true;
+			}
+		}
+		return false;
+	}
+
+	uint32_t literal(const std::string& key, const nlohmann::json& value,
+		bool ordering) {
+		if (value.is_string()) {
+			return _out.literalString(value.get<std::string>());
+		}
+		if (value.is_number_unsigned() && value.get<uint64_t>() >
+			static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+			throw CompileError(fmt::format(
+				"condition '{}' integer is out of range", key));
+		}
+		if (value.is_number_integer()) {
+			return _out.literal(Value::ofInteger(value.get<int64_t>()));
+		}
+		if (value.is_number_float()) {
+			return _out.literal(Value::ofFloat(value.get<double>()));
+		}
+		if (!ordering && value.is_boolean()) {
+			return _out.literal(Value::ofBoolean(value.get<bool>()));
+		}
+		throw CompileError(fmt::format("condition '{}' must be {}", key,
+			ordering ? "a number or a string"
+				: "a string, number, or boolean"));
+	}
+};
+
+#define VRL_TRY(expression) \
+	do { \
+		const Outcome vrl_outcome = (expression); \
+		if (vrl_outcome != Outcome::Ok) { \
+			return vrl_outcome; \
+		} \
+	} while (0)
+
+class Exec {
+public:
+	Exec(const Program::Impl& program, StackLogFrame& frame, Arena& arena)
+		: _program(program), _frame(frame), _arena(arena) {}
+
+	// The nodes that make up almost every condition are handled here, in a
+	// function small enough to stay cheap to call; everything else goes
+	// through evalGeneral().
+	Outcome eval(uint32_t index, Value& out) {
+		const Node& node = _program.nodes[index];
+		switch (node.op) {
+			case Op::Literal:
+				out = _program.constants[node.a];
+				return Outcome::Ok;
+			case Op::Path:
+				load(_program.paths[node.a], out);
+				return Outcome::Ok;
+			case Op::Exists: {
+				const PathRef& path = _program.paths[node.a];
+				const bool present = path.segments.size() == 1
+					? find(path) != nullptr : loadNested(path, out);
+				out.setBoolean(present);
+				return Outcome::Ok;
+			}
+			case Op::EqConst:
+			case Op::NeConst:
+				out.setBoolean(equalsConstant(
+					find(_program.paths[node.a]),
+					_program.constants[node.b]) == (node.op == Op::EqConst));
+				return Outcome::Ok;
+			case Op::And: {
+				VRL_TRY(eval(node.a, out));
+				if (out.kind == Kind::Null ||
+					(out.kind == Kind::Boolean && !out.boolean)) {
+					out.setBoolean(false);
+					return Outcome::Ok;
+				}
+				if (out.kind != Kind::Boolean) {
+					return fail("'&&' requires boolean operands");
+				}
+				VRL_TRY(eval(node.b, out));
+				if (out.kind != Kind::Boolean && out.kind != Kind::Null) {
+					return fail("'&&' requires boolean operands");
+				}
+				out.setBoolean(out.kind == Kind::Boolean && out.boolean);
+				return Outcome::Ok;
+			}
+			case Op::Or:
+				VRL_TRY(eval(node.a, out));
+				if (out.kind == Kind::Null ||
+					(out.kind == Kind::Boolean && !out.boolean)) {
+					return eval(node.b, out);
+				}
+				return Outcome::Ok;
+			case Op::Not:
+				VRL_TRY(eval(node.a, out));
+				if (out.kind != Kind::Boolean) {
+					return fail("'!' requires a boolean");
+				}
+				out.setBoolean(!out.boolean);
+				return Outcome::Ok;
+			default:
+				return evalGeneral(node, out);
+		}
+	}
+
+private:
+	const Program::Impl& _program;
+	StackLogFrame& _frame;
+	Arena& _arena;
+
+	__attribute__((noinline))
+	Outcome evalGeneral(const Node& node, Value& out) {
+		switch (node.op) {
+			case Op::Eq: case Op::Ne: {
+				Value left;
+				Value right;
+				VRL_TRY(eval(node.a, left));
+				VRL_TRY(eval(node.b, right));
+				out.setBoolean(
+					looseEquals(left, right) == (node.op == Op::Eq));
+				return Outcome::Ok;
+			}
+			case Op::Lt: case Op::Le: case Op::Gt: case Op::Ge: {
+				Value left;
+				Value right;
+				VRL_TRY(eval(node.a, left));
+				VRL_TRY(eval(node.b, right));
+				int compared = 0;
+				if (!order(left, right, compared)) {
+					return fail("values of these types cannot be compared");
+				}
+				out.setBoolean(
+					node.op == Op::Lt ? compared < 0 :
+					node.op == Op::Le ? compared <= 0 :
+					node.op == Op::Gt ? compared > 0 : compared >= 0);
+				return Outcome::Ok;
+			}
+			case Op::Coalesce: {
+				const Outcome outcome = eval(node.a, out);
+				return outcome == Outcome::Error ? eval(node.b, out) : outcome;
+			}
+			case Op::Add: case Op::Sub: case Op::Mul: case Op::Div: {
+				Value left;
+				Value right;
+				VRL_TRY(eval(node.a, left));
+				VRL_TRY(eval(node.b, right));
+				return arithmetic(node.op, left, right, out);
+			}
+			case Op::Call:
+				return call(node, out);
+			case Op::Del:
+				remove(_program.paths[node.a], out);
+				return Outcome::Ok;
+			case Op::Assign:
+				VRL_TRY(eval(node.b, out));
+				return store(_program.paths[node.a], out);
+			case Op::Rename:
+				return rename(_program.paths[node.a],
+					_program.paths[node.b], out);
+			case Op::AssignRoot:
+				return assignRoot(node, out);
+			case Op::If: {
+				Value predicate;
+				VRL_TRY(eval(node.a, predicate));
+				if (predicate.kind != Kind::Boolean) {
+					return fail("'if' requires a boolean predicate");
+				}
+				if (predicate.boolean) {
+					return eval(node.b, out);
+				}
+				if (node.c != NONE) {
+					return eval(node.c, out);
+				}
+				out = Value();
+				return Outcome::Ok;
+			}
+			case Op::Block:
+				for (uint32_t i = 0; i < node.count; ++i) {
+					VRL_TRY(eval(_program.lists[node.first + i], out));
+				}
+				return Outcome::Ok;
+			case Op::Abort:
+				return Outcome::Abort;
+			default:
+				return fail("invalid program");
+		}
+	}
+
+	// `element` is null when the field is missing, which reads as null.
+	static bool equalsConstant(const MsgPackElement* element,
+		const Value& constant) noexcept {
+		if (!element) {
+			return constant.kind == Kind::Null;
+		}
+		if (constant.kind == Kind::Bytes) {
+			return element->type == MsgPackType::String &&
+				sameBytes(element->val, constant.bytes);
+		}
+		Value value;
+		readElement(*element, value);
+		return looseEquals(value, constant);
+	}
+
+	Outcome fail(const char* reason) {
+		_program.error = reason;
+		return Outcome::Error;
+	}
+
+	MsgPackElement* find(const PathRef& path) {
+		const std::string_view key = path.key;
+		MsgPackElement* elements = _frame.elements.data();
+		const size_t count = _frame.count;
+		if (path.hint < count && sameBytes(elements[path.hint].key, key)) {
+			return &elements[path.hint];
+		}
+		for (size_t i = 0; i < count; ++i) {
+			if (sameBytes(elements[i].key, key)) {
+				path.hint = static_cast<uint8_t>(i);
+				return &elements[i];
+			}
+		}
+		return nullptr;
+	}
+
+	// A missing path reads as null; the result tells the two apart.
+	bool load(const PathRef& path, Value& out) {
+		if (path.segments.size() != 1) {
+			return loadNested(path, out);
+		}
+		const MsgPackElement* top = find(path);
+		if (!top) {
+			out.setNull();
+			return false;
+		}
+		readElement(*top, out);
+		return true;
+	}
+
+	// Walks into map fields. Kept apart from load() because decoding a
+	// nested map needs a full frame on the stack.
+	__attribute__((noinline))
+	bool loadNested(const PathRef& path, Value& out) {
+		const MsgPackElement* top = find(path);
+		if (!top) {
+			out.setNull();
+			return false;
+		}
+		MsgPackElement current = *top;
+		for (size_t i = 1; i < path.segments.size(); ++i) {
+			if (current.type != MsgPackType::Map) {
+				out.setNull();
+				return false;
+			}
+			const StackLogFrame nested =
+				parse_msgpack_map_zero_copy(current.val);
+			auto child = nested.find(path.segments[i]);
+			if (!child) {
+				out.setNull();
+				return false;
+			}
+			current = *child;
+		}
+		readElement(current, out);
+		return true;
+	}
+
+	std::string_view wireBytes(const Value& value, uint64_t bits) {
+		if (!value.bytes.empty()) {
+			return value.bytes;
+		}
+		char* encoded = _arena.allocate(sizeof(bits));
+		encodeBigEndian(bits, encoded);
+		return std::string_view(encoded, sizeof(bits));
+	}
+
+	MsgPackElement toElement(std::string_view key, const Value& value) {
+		switch (value.kind) {
+			case Kind::Null:
+				return {MsgPackType::Null, key, {}};
+			case Kind::Boolean:
+				return {MsgPackType::Boolean, key, std::string_view(
+					value.boolean ? &TRUE_BYTE : &FALSE_BYTE, 1)};
+			case Kind::Integer:
+				return {MsgPackType::Integer, key, wireBytes(
+					value, static_cast<uint64_t>(value.integer))};
+			case Kind::Float:
+				return {MsgPackType::Float, key,
+					wireBytes(value, floatBits(value.real))};
+			case Kind::Bytes:
+				return {MsgPackType::String, key, value.bytes};
+			case Kind::Opaque:
+				return {value.opaque, key, value.bytes};
+		}
+		return {MsgPackType::Null, key, {}};
+	}
+
+	// The helpers below are kept out of line so that their buffers and
+	// register use do not burden the two recursive evaluation functions.
+	__attribute__((noinline))
+	Outcome store(const PathRef& path, const Value& value) {
+		const MsgPackElement element =
+			toElement(path.key, value);
+		if (MsgPackElement* existing = find(path)) {
+			*existing = element;
+			return Outcome::Ok;
+		}
+		if (_frame.count >= MAX_FIELDS_PER_LOG) {
+			return fail("the event already holds the maximum number of fields");
+		}
+		_frame.elements[_frame.count++] = element;
+		return Outcome::Ok;
+	}
+
+	__attribute__((noinline))
+	Outcome assignRoot(const Node& node, Value& out) {
+		Value values[MAX_FIELDS_PER_LOG];
+		for (uint32_t i = 0; i < node.count; ++i) {
+			const Outcome outcome = eval(
+				_program.lists[node.first + 2 * i + 1], values[i]);
+			if (outcome != Outcome::Ok) {
+				return outcome;
+			}
+		}
+		_frame.count = 0;
+		for (uint32_t i = 0; i < node.count; ++i) {
+			const auto& key =
+				_program.constants[_program.lists[node.first + 2 * i]];
+			_frame.elements[_frame.count++] = toElement(key.bytes, values[i]);
+		}
+		out = Value();
+		return Outcome::Ok;
+	}
+
+	void erase(size_t index) {
+		for (size_t i = index; i + 1 < _frame.count; ++i) {
+			_frame.elements[i] = _frame.elements[i + 1];
+		}
+		--_frame.count;
+	}
+
+	void remove(const PathRef& path, Value& out) {
+		MsgPackElement* existing = find(path);
+		if (!existing) {
+			out = Value();
+			return;
+		}
+		out = fromElement(*existing);
+		erase(static_cast<size_t>(existing - _frame.elements.data()));
+	}
+
+	// `.to = del(.from)`: retitles the field where it stands, so the record
+	// keeps its field order and no element is moved unless `.to` existed.
+	__attribute__((noinline))
+	Outcome rename(const PathRef& to, const PathRef& from, Value& out) {
+		MsgPackElement* source = find(from);
+		if (!source) {
+			out = Value();
+			return store(to, out);
+		}
+		out = fromElement(*source);
+		const std::string_view key = to.key;
+		if (sameBytes(source->key, key)) {
+			return Outcome::Ok;
+		}
+		if (MsgPackElement* target = find(to)) {
+			auto source_index =
+				static_cast<size_t>(source - _frame.elements.data());
+			const auto target_index =
+				static_cast<size_t>(target - _frame.elements.data());
+			erase(target_index);
+			if (source_index > target_index) {
+				--source_index;
+			}
+			source = &_frame.elements[source_index];
+		}
+		source->key = key;
+		return Outcome::Ok;
+	}
+
+	__attribute__((noinline))
+	Outcome arithmetic(Op op, const Value& left, const Value& right,
+		Value& out) {
+		if (op == Op::Add) {
+			if (left.kind == Kind::Bytes && right.kind == Kind::Bytes) {
+				out = Value::ofBytes(concatenate(left.bytes, right.bytes));
+				return Outcome::Ok;
+			}
+			if (left.kind == Kind::Bytes && right.kind == Kind::Null) {
+				out = left;
+				return Outcome::Ok;
+			}
+			if (left.kind == Kind::Null && right.kind == Kind::Bytes) {
+				out = right;
+				return Outcome::Ok;
+			}
+		}
+		if (!isNumber(left) || !isNumber(right)) {
+			return fail("arithmetic requires numeric operands");
+		}
+		if (op == Op::Div) {
+			const double divisor = asDouble(right);
+			if (divisor == 0.0) {
+				return fail("division by zero");
+			}
+			out = Value::ofFloat(asDouble(left) / divisor);
+			return Outcome::Ok;
+		}
+		if (left.kind == Kind::Integer && right.kind == Kind::Integer) {
+			const auto a = static_cast<uint64_t>(left.integer);
+			const auto b = static_cast<uint64_t>(right.integer);
+			const uint64_t result =
+				op == Op::Add ? a + b : op == Op::Sub ? a - b : a * b;
+			out = Value::ofInteger(static_cast<int64_t>(result));
+			return Outcome::Ok;
+		}
+		const double a = asDouble(left);
+		const double b = asDouble(right);
+		out = Value::ofFloat(
+			op == Op::Add ? a + b : op == Op::Sub ? a - b : a * b);
+		return Outcome::Ok;
+	}
+
+	std::string_view concatenate(std::string_view left, std::string_view right) {
+		if (left.empty()) {
+			return right;
+		}
+		if (right.empty()) {
+			return left;
+		}
+		char* joined = _arena.allocate(left.size() + right.size());
+		std::memcpy(joined, left.data(), left.size());
+		std::memcpy(joined + left.size(), right.data(), right.size());
+		return std::string_view(joined, left.size() + right.size());
+	}
+
+	template <typename Map>
+	std::string_view mapCase(std::string_view text, Map map) {
+		size_t first = 0;
+		while (first < text.size() && map(text[first]) == text[first]) {
+			++first;
+		}
+		if (first == text.size()) {
+			return text;
+		}
+		char* mapped = _arena.allocate(text.size());
+		std::memcpy(mapped, text.data(), first);
+		for (size_t i = first; i < text.size(); ++i) {
+			mapped[i] = map(text[i]);
+		}
+		return std::string_view(mapped, text.size());
+	}
+
+	__attribute__((noinline))
+	Outcome toInteger(const Value& value, Value& out) {
+		switch (value.kind) {
+			case Kind::Integer:
+				out = value;
+				return Outcome::Ok;
+			case Kind::Float: {
+				constexpr double limit = 9223372036854775808.0;
+				const double real = value.real;
+				out = Value::ofInteger(
+					real >= limit ? std::numeric_limits<int64_t>::max() :
+					real < -limit ? std::numeric_limits<int64_t>::min() :
+					static_cast<int64_t>(real));
+				return Outcome::Ok;
+			}
+			case Kind::Boolean:
+				out = Value::ofInteger(value.boolean ? 1 : 0);
+				return Outcome::Ok;
+			case Kind::Null:
+				out = Value::ofInteger(0);
+				return Outcome::Ok;
+			case Kind::Bytes: {
+				int64_t parsed = 0;
+				if (!parseInteger(value.bytes, parsed)) {
+					return fail("to_int: the string is not an integer");
+				}
+				out.setInteger(parsed);
+				return Outcome::Ok;
+			}
+			default:
+				return fail("to_int: unsupported value type");
+		}
+	}
+
+	__attribute__((noinline))
+	Outcome toFloat(const Value& value, Value& out) {
+		switch (value.kind) {
+			case Kind::Float:
+				out = value;
+				return Outcome::Ok;
+			case Kind::Integer:
+				out = Value::ofFloat(static_cast<double>(value.integer));
+				return Outcome::Ok;
+			case Kind::Boolean:
+				out = Value::ofFloat(value.boolean ? 1.0 : 0.0);
+				return Outcome::Ok;
+			case Kind::Null:
+				out = Value::ofFloat(0.0);
+				return Outcome::Ok;
+			case Kind::Bytes: {
+				double parsed = 0.0;
+				if (!parseFloat(value.bytes, parsed)) {
+					return fail("to_float: the string is not a number");
+				}
+				out = Value::ofFloat(parsed);
+				return Outcome::Ok;
+			}
+			default:
+				return fail("to_float: unsupported value type");
+		}
+	}
+
+	__attribute__((noinline))
+	Outcome toBoolean(const Value& value, Value& out) {
+		switch (value.kind) {
+			case Kind::Boolean:
+				out = value;
+				return Outcome::Ok;
+			case Kind::Integer:
+				out = Value::ofBoolean(value.integer != 0);
+				return Outcome::Ok;
+			case Kind::Float:
+				out = Value::ofBoolean(value.real != 0.0);
+				return Outcome::Ok;
+			case Kind::Null:
+				out = Value::ofBoolean(false);
+				return Outcome::Ok;
+			case Kind::Bytes: {
+				bool parsed = false;
+				if (!parseBoolean(value.bytes, parsed)) {
+					return fail("to_bool: the string is not a boolean");
+				}
+				out = Value::ofBoolean(parsed);
+				return Outcome::Ok;
+			}
+			default:
+				return fail("to_bool: unsupported value type");
+		}
+	}
+
+	__attribute__((noinline))
+	Outcome toText(const Value& value, Value& out) {
+		switch (value.kind) {
+			case Kind::Bytes:
+				out = value;
+				return Outcome::Ok;
+			case Kind::Integer: {
+				char buffer[24];
+				auto [end, error] = std::to_chars(
+					buffer, buffer + sizeof(buffer), value.integer);
+				out = Value::ofBytes(_arena.store(std::string_view(
+					buffer, static_cast<size_t>(end - buffer))));
+				return Outcome::Ok;
+			}
+			case Kind::Float: {
+				char buffer[FLOAT_TEXT_BYTES];
+				const size_t size =
+					formatFloatInto(buffer, sizeof(buffer), value.real);
+				out = Value::ofBytes(
+					_arena.store(std::string_view(buffer, size)));
+				return Outcome::Ok;
+			}
+			case Kind::Boolean:
+				out = Value::ofBytes(value.boolean ? "true" : "false");
+				return Outcome::Ok;
+			case Kind::Null:
+				out = Value::ofBytes({});
+				return Outcome::Ok;
+			default:
+				return fail("to_string: unsupported value type");
+		}
+	}
+
+	__attribute__((noinline))
+	Outcome call(const Node& node, Value& out) {
+		Value arguments[3];
+		for (uint32_t i = 0; i < node.count; ++i) {
+			VRL_TRY(eval(_program.lists[node.first + i], arguments[i]));
+		}
+		const Value& value = arguments[0];
+		switch (node.fn) {
+			case Fn::ToInt: return toInteger(value, out);
+			case Fn::ToFloat: return toFloat(value, out);
+			case Fn::ToBool: return toBoolean(value, out);
+			case Fn::ToString: return toText(value, out);
+			case Fn::Int: return expect(value, Kind::Integer, out);
+			case Fn::Float: return expect(value, Kind::Float, out);
+			case Fn::Bool: return expect(value, Kind::Boolean, out);
+			case Fn::String: return expect(value, Kind::Bytes, out);
+			case Fn::IsNull:
+				out = Value::ofBoolean(value.kind == Kind::Null);
+				return Outcome::Ok;
+			case Fn::IsString:
+				out = Value::ofBoolean(value.kind == Kind::Bytes);
+				return Outcome::Ok;
+			case Fn::IsInteger:
+				out = Value::ofBoolean(value.kind == Kind::Integer);
+				return Outcome::Ok;
+			case Fn::IsFloat:
+				out = Value::ofBoolean(value.kind == Kind::Float);
+				return Outcome::Ok;
+			case Fn::IsBoolean:
+				out = Value::ofBoolean(value.kind == Kind::Boolean);
+				return Outcome::Ok;
+			case Fn::Downcase:
+			case Fn::Upcase:
+				if (value.kind != Kind::Bytes) {
+					return fail("expected a string");
+				}
+				out = Value::ofBytes(node.fn == Fn::Downcase
+					? mapCase(value.bytes, lowerAscii)
+					: mapCase(value.bytes, upperAscii));
+				return Outcome::Ok;
+			case Fn::Contains:
+			case Fn::StartsWith:
+			case Fn::EndsWith: {
+				const Value& needle = arguments[1];
+				bool case_sensitive = true;
+				if (node.count == 3) {
+					if (arguments[2].kind != Kind::Boolean) {
+						return fail("case_sensitive must be a boolean");
+					}
+					case_sensitive = arguments[2].boolean;
+				}
+				if (value.kind != Kind::Bytes || needle.kind != Kind::Bytes) {
+					return fail("expected a string");
+				}
+				out = Value::ofBoolean(
+					matches(node.fn, value.bytes, needle.bytes, case_sensitive));
+				return Outcome::Ok;
+			}
+			case Fn::Length:
+			case Fn::Strlen: {
+				if (value.kind != Kind::Bytes) {
+					return fail("expected a string");
+				}
+				size_t size = value.bytes.size();
+				if (node.fn == Fn::Strlen) {
+					size = static_cast<size_t>(std::count_if(
+						value.bytes.begin(), value.bytes.end(), [](char c) {
+							return (static_cast<unsigned char>(c) & 0xC0) != 0x80;
+						}));
+				}
+				out = Value::ofInteger(static_cast<int64_t>(size));
+				return Outcome::Ok;
+			}
+			default:
+				return fail("invalid function");
+		}
+	}
+
+	Outcome expect(const Value& value, Kind kind, Value& out) {
+		if (value.kind != kind) {
+			return fail("the value does not have the asserted type");
+		}
+		out = value;
+		return Outcome::Ok;
+	}
+
+	static bool matches(Fn fn, std::string_view value, std::string_view needle,
+		bool case_sensitive) {
+		if (needle.size() > value.size()) {
+			return false;
+		}
+		if (fn == Fn::Contains) {
+			return case_sensitive
+				? value.find(needle) != std::string_view::npos
+				: containsFold(value, needle);
+		}
+		const auto part = fn == Fn::StartsWith
+			? value.substr(0, needle.size())
+			: value.substr(value.size() - needle.size());
+		return case_sensitive ? part == needle : equalsFold(part, needle);
+	}
+};
+
+#undef VRL_TRY
+
+std::unique_ptr<Program::Impl> parse(std::string_view source, bool read_only) {
+	auto impl = std::make_unique<Program::Impl>();
+	impl->read_only = read_only;
+	impl->root = Parser(source, *impl).program();
+	if (read_only && impl->nodes[impl->root].type == StaticType::Other) {
+		throw CompileError("VRL conditions must return a boolean");
+	}
+	return impl;
+}
+
+} // namespace
+
+std::string formatFloat(double value) {
+	char buffer[FLOAT_TEXT_BYTES];
+	return std::string(buffer, formatFloatInto(buffer, sizeof(buffer), value));
+}
+
+Program::Program() noexcept = default;
+Program::Program(Program&&) noexcept = default;
+Program& Program::operator=(Program&&) noexcept = default;
+Program::~Program() = default;
+
+Program Program::compile(std::string_view source) {
+	Program program;
+	program._impl = parse(source, false);
+	return program;
+}
+
+Program Program::compileCondition(std::string_view source) {
+	Program program;
+	program._impl = parse(source, true);
+	return program;
+}
+
+Program Program::conditionFromJson(const nlohmann::json& condition) {
+	if (condition.is_string()) {
+		return compileCondition(
+			std::string_view(condition.get_ref<const std::string&>()));
+	}
+	if (!condition.is_object()) {
+		throw CompileError("condition must be a VRL string or an object");
+	}
+	auto type = condition.find("type");
+	if (type != condition.end()) {
+		if (!type->is_string() ||
+			type->get_ref<const std::string&>() != "vrl") {
+			throw CompileError(fmt::format(
+				"condition type {} is not supported; use \"vrl\"",
+				type->dump()));
+		}
+		auto source = condition.find("source");
+		if (source == condition.end() || !source->is_string()) {
+			throw CompileError("a vrl condition requires a string 'source'");
+		}
+		return compileCondition(
+			std::string_view(source->get_ref<const std::string&>()));
+	}
+	Program program;
+	program._impl = std::make_unique<Impl>();
+	program._impl->read_only = true;
+	program._impl->root = PredicateBuilder(*program._impl).build(condition);
+	return program;
+}
+
+bool Program::check(const StackLogFrame& frame, Arena& arena) const {
+	Value result;
+	_impl->error = nullptr;
+	if (_impl->read_only) {
+		// A read-only program has no node that writes to the frame.
+		Exec exec(*_impl, const_cast<StackLogFrame&>(frame), arena);
+		return exec.eval(_impl->root, result) == Outcome::Ok &&
+			result.kind == Kind::Boolean && result.boolean;
+	}
+	StackLogFrame copy = frame;
+	Exec exec(*_impl, copy, arena);
+	return exec.eval(_impl->root, result) == Outcome::Ok &&
+		result.kind == Kind::Boolean && result.boolean;
+}
+
+Outcome Program::run(StackLogFrame& frame, Arena& arena) const {
+	Value result;
+	_impl->error = nullptr;
+	return Exec(*_impl, frame, arena).eval(_impl->root, result);
+}
+
+const char* Program::lastError() const noexcept {
+	return _impl ? _impl->error : nullptr;
+}
+
+} // namespace RapidIngestor::Vrl

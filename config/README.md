@@ -66,8 +66,13 @@ any listener is created.
   - [Unix domain sockets](#unix-domain-sockets)
   - [`internal_metrics` source](#internal_metrics-source)
 - [Transforms](#transforms)
+  - [Conditions](#conditions)
   - [`filter`](#filter)
   - [`route`](#route)
+  - [`remap`](#remap)
+  - [`sample`](#sample)
+  - [`throttle`](#throttle)
+  - [VRL subset reference](#vrl-subset-reference)
 - [Sinks](#sinks)
   - [Common ClickHouse sink fields](#common-clickhouse-sink-fields)
   - [Credential injection](#credential-injection)
@@ -268,36 +273,111 @@ Transforms are named pipeline components with an explicit `type` and one or
 more `inputs`. Output is referenced the same way as a source: bare id for the
 default output, `<id>.<port>` for a named port.
 
+The built-in transforms follow the Vector transforms of the same name:
+
+| Type | Purpose | Named ports |
+|---|---|---|
+| [`filter`](#filter) | Keep records that match a condition. | - |
+| [`route`](#route) | Split a stream by named conditions. | one per route, `_unmatched` |
+| [`remap`](#remap) | Rename, add, remove, convert, and project fields. | `dropped` |
+| [`sample`](#sample) | Keep 1 in N records, or a ratio of them. | - |
+| [`throttle`](#throttle) | Rate-limit records, optionally per key. | - |
+
+Conditions and `remap` programs are written in a subset of the
+[Vector Remap Language](https://vector.dev/docs/reference/vrl/) (VRL). Each is
+compiled once per shard when the pipeline starts, and compile errors are
+reported by `validate-config` with the component path and source position:
+
+```text
+configuration invalid: transforms.shape: source: VRL error at line 2, column 9: function 'parse_json' is not supported
+```
+
+Transforms run synchronously on the shard that received the record and do not
+copy field values. A value read from a record stays a view into the receive
+buffer; only values a program creates (a converted number, a concatenated
+string) are written to a per-transform scratch buffer that is reused for
+every record.
+
+### Conditions
+
+`filter`, `route`, and the `exclude` option of `sample` and `throttle` take a
+condition, in any of three forms:
+
+```json
+"condition": ".status != \"error\" && exists(.trace_id)"
+```
+
+```json
+"condition": { "type": "vrl", "source": ".attempts >= 3" }
+```
+
+```json
+"condition": { "field": "status", "not_equals": "error" }
+```
+
+The first two are VRL and are what Vector accepts. The third is a declarative
+predicate for simple cases; it compiles to the same program.
+
+A condition matches when it evaluates to boolean `true`. A missing field
+reads as `null`. A runtime error (for example ordering a string against a
+number) or a non-boolean result is not a match.
+
+Declarative predicate keys:
+
+| Key | Value | Matches when |
+|---|---|---|
+| `field` | string | Names the top-level field the operators below test. Taken literally: `"service.name"` is one field, not a nested path. |
+| `equals` | string, number, boolean | The field has this value. Integers and floats compare numerically. |
+| `not_equals` | string, number, boolean | The field does not have this value, or is missing. |
+| `greater_than`, `greater_or_equal`, `less_than`, `less_or_equal` | number or string | The field is a number (or string) ordered accordingly. A field of another type does not match. |
+| `exists` | boolean | The field is present (`true`) or absent (`false`). |
+| `all` | array of predicates | Every predicate matches. |
+| `any` | array of predicates | At least one predicate matches. |
+| `not` | predicate | The predicate does not match. |
+
+Several operators in one object must all hold:
+
+```json
+{ "field": "attempts", "greater_than": 1, "less_or_equal": 5 }
+```
+
+```json
+{
+  "any": [
+    { "field": "status", "equals": "error" },
+    { "all": [
+      { "field": "duration_ms", "greater_or_equal": 1000 },
+      { "field": "trace_id", "exists": true }
+    ] }
+  ]
+}
+```
+
 ### `filter`
 
-Synchronous exact-equality predicate over a single field. Supported value
-kinds: string, signed integer, boolean.
+Forwards the records that match `condition` and drops the rest.
 
 ```json
 {
   "type": "filter",
-  "inputs": ["otel_in.traces"],
-  "condition": { "field": "severity", "equals": "error" }
+  "inputs": ["otel_in.logs"],
+  "condition": ".severity != \"DEBUG\" && .\"service.name\" == \"checkout\""
 }
 ```
 
-A record that doesn't match `condition` is dropped (not forwarded). Other
-transform types are rejected explicitly at configuration time until their
-execution semantics are implemented.
-
 ### `route`
 
-Named equality branches over a single field per branch. Each branch is an
-output port `route.<branch>`; a record that matches more than one branch's
-condition is emitted on every matching branch (it is not exclusive/first-match).
+Splits a stream into named outputs. Each route is a condition and an output
+port `<id>.<route>`. A record is emitted on every route it matches (routes
+are not exclusive).
 
 ```json
 {
   "type": "route",
   "inputs": ["forward_in"],
-  "routes": {
-    "errors": { "field": "status", "equals": "error" },
-    "ok": { "field": "status", "equals": "ok" }
+  "route": {
+    "errors": ".status == \"error\"",
+    "slow": ".duration_ms > 1000"
   }
 }
 ```
@@ -305,6 +385,183 @@ condition is emitted on every matching branch (it is not exclusive/first-match).
 ```json
 "inputs": ["status_router.errors"]
 ```
+
+| Field | Type | Default | Notes |
+|---|---|---|---|
+| `route` | object | - | Required. Route name to condition. `routes` is accepted as an alias. The names `_unmatched` and `_default` are reserved. |
+| `reroute_unmatched` | boolean | `true` | Send records that match no route to `<id>._unmatched`. When `false`, or when nothing consumes that port, they are dropped. |
+
+`<id>._unmatched` is the default route:
+
+```json
+"inputs": ["status_router._unmatched"]
+```
+
+A consumer that names the bare transform id (`"inputs": ["status_router"]`)
+receives every record that matched at least one route, once per match; it
+does not receive unmatched records.
+
+### `remap`
+
+Runs a VRL program against each record. This is how fields are renamed,
+added, removed, converted, and projected.
+
+```json
+{
+  "type": "remap",
+  "inputs": ["otel_in.traces"],
+  "source": ".service = del(.\"service.name\")\n.duration_ms = to_int!(.duration_ms)\ndel(.payload)",
+  "drop_on_error": true,
+  "reroute_dropped": true
+}
+```
+
+| Field | Type | Default | Notes |
+|---|---|---|---|
+| `source` | string | - | Required. The VRL program. |
+| `drop_on_error` | boolean | `false` | What to do with a record whose program fails at runtime: `false` forwards the original, unmodified record; `true` drops it. |
+| `drop_on_abort` | boolean | `true` | What to do with a record whose program runs `abort`: `true` drops it; `false` forwards the original, unmodified record. |
+| `reroute_dropped` | boolean | `false` | Send dropped records, unmodified, to `<id>.dropped` instead of discarding them. |
+
+Common operations:
+
+| Operation | VRL |
+|---|---|
+| Rename a field | `.service = del(."service.name")` |
+| Add or overwrite a field | `.environment = "production"` |
+| Remove a field | `del(.payload)` |
+| Keep only listed fields (projection) | `. = {"status": .status, "trace_id": .trace_id}` |
+| Convert a type | `.attempts = to_int!(.attempts)` |
+| Convert with a fallback | `.attempts = to_int(.attempts) ?? 0` |
+| Conditional change | `if .status == "ERROR" { .priority = 1 } else { .priority = 5 }` |
+| Drop a record | `if .severity == "DEBUG" { abort }` |
+
+A rename keeps the field in its position, and a projection emits fields in
+the order they are written, so column order in `raw_text` output is
+predictable. A field projected from a missing source is present with a null
+value.
+
+### `sample`
+
+Forwards a fraction of the records.
+
+```json
+{
+  "type": "sample",
+  "inputs": ["otel_in.traces"],
+  "rate": 10,
+  "key_field": "trace_id",
+  "exclude": ".status == \"ERROR\""
+}
+```
+
+| Field | Type | Default | Notes |
+|---|---|---|---|
+| `rate` | integer | - | Forward 1 out of every `rate` records. Exactly one of `rate` or `ratio` is required. |
+| `ratio` | number | - | Forward this fraction of records, greater than `0` and at most `1`. |
+| `key_field` | string | - | Top-level field whose value decides the outcome. Records with the same value are all kept or all dropped, so a whole trace is sampled together; `rate`/`ratio` then applies to distinct values. Records without the field are sampled independently. |
+| `sample_rate_key` | string | `"sample_rate"` | Field added to forwarded records holding the rate or ratio as a string. Set to `""` to add nothing. |
+| `exclude` | condition | - | Records matching it are always forwarded, without the `sample_rate_key` field. |
+
+The key decision is a fixed hash of the value, so every shard and every
+`rapid_ingestor` instance keeps the same keys.
+
+### `throttle`
+
+Rate-limits records with a token bucket that holds `threshold` records and
+refills continuously over `window_secs`.
+
+```json
+{
+  "type": "throttle",
+  "inputs": ["forward_in"],
+  "threshold": 1000,
+  "window_secs": 1,
+  "key_field": "{{ service }}"
+}
+```
+
+| Field | Type | Default | Notes |
+|---|---|---|---|
+| `threshold` | integer | - | Required. Records allowed per window. |
+| `window_secs` | number | - | Required. Window length in seconds; may be fractional. |
+| `key_field` | string template | - | Groups records into independently limited buckets. `{{ field }}` is replaced by that top-level field's value; other text is literal. Records missing a referenced field share one bucket. |
+| `exclude` | condition | - | Records matching it are never limited. |
+
+Like the source `rate_limit_bytes_per_second`, the limit is enforced
+independently on each shard: with `N` shards receiving traffic for a key, up
+to `N * threshold` records per window can pass.
+
+### VRL subset reference
+
+Syntax:
+
+| Construct | Example |
+|---|---|
+| Field path | `.status`, `."service.name"`, `.kubernetes.namespace` |
+| Literals | `"text"`, `s'raw text'`, `42`, `-1.5`, `true`, `false`, `null` |
+| Comparison | `==` `!=` `<` `<=` `>` `>=` |
+| Logic | `&&` `\|\|` `!` |
+| Arithmetic | `+` `-` `*` `/` (`+` also concatenates strings) |
+| Error coalescing | `to_int(.n) ?? 0` |
+| Assignment | `.field = expression` |
+| Root assignment | `. = { "key": expression, ... }` |
+| Conditional | `if a { ... } else if b { ... } else { ... }` |
+| Abort | `abort` |
+| Grouping, blocks | `( ... )`, `{ ...; ... }` |
+| Statement separators | newline or `;` |
+| Comments | `# to end of line` |
+
+Operator precedence, lowest to highest, is VRL's: `??`, then `&&` and `||`
+(one level, left to right), then `==` `!=`, then `<` `<=` `>` `>=`, then
+`+` `-`, then `*` `/`, then `!`. Because `&&` and `||` share a level,
+`a || b && c` means `(a || b) && c`; use parentheses when mixing them.
+
+Functions:
+
+| Function | Result |
+|---|---|
+| `exists(.field)` | Whether the field is present. |
+| `del(.field)` | Removes a top-level field and returns its value (`null` if absent). |
+| `to_int(v)`, `to_float(v)`, `to_bool(v)`, `to_string(v)` | Converts between scalar types. Fails for a string that does not parse and for maps and arrays. `null` converts to `0`, `0.0`, `false`, `""`. `to_bool` accepts `true`/`t`/`yes`/`y`, `false`/`f`/`no`/`n` in any case, and integers. |
+| `int(v)`, `float(v)`, `bool(v)`, `string(v)` | Returns `v` if it has that type, otherwise fails. |
+| `is_null(v)`, `is_string(v)`, `is_integer(v)`, `is_float(v)`, `is_boolean(v)` | Type test. |
+| `downcase(v)`, `upcase(v)` | Case conversion (ASCII). |
+| `contains(v, s)`, `starts_with(v, s)`, `ends_with(v, s)` | Substring tests. Each takes an optional `case_sensitive: false` (ASCII). |
+| `length(v)`, `strlen(v)` | String length in bytes, and in UTF-8 characters. |
+
+A function may be written with `!` (`to_int!(.n)`), as VRL requires for a
+call that can fail.
+
+Type rules follow VRL: `==` and `!=` accept any types and compare integers
+with floats numerically; ordering requires two numbers or two strings; `/`
+always yields a float and fails on a zero divisor; `!` and `if` require a
+boolean; `a || b` yields `b` when `a` is `null` or `false`.
+
+Differences from Vector:
+
+- Vector refuses to compile a program with an unhandled fallible expression.
+  Here it compiles, and a runtime error ends the program exactly as a failing
+  `!` call would. Every program Vector accepts within this subset behaves the
+  same; some programs Vector rejects are accepted.
+- Records are flat. Only top-level fields can be assigned or deleted. A
+  nested path such as `.kubernetes.namespace` can be read when the field is a
+  map, in the encodings the sink's nested-map rendering also understands.
+- A record holds at most 32 fields; adding a 33rd is a runtime error.
+- Not supported, and rejected at configuration time: local variables, arrays
+  and index paths, object literals other than `. = { ... }`, object merge
+  (`|`, `|=`), regular expression and timestamp literals, string templates,
+  closures, `return`, error-capturing assignment (`.a, err = ...`), metadata
+  paths (`%`), and functions not listed above.
+- `remap`: dropped records are not annotated with `metadata.dropped`; the
+  `file` and `timezone` options are not supported.
+- `sample`: `ratio_field`, `rate_field`, and `group_by` are not supported.
+  The key hash is not Vector's, so the set of kept keys differs while the
+  kept proportion is the same.
+- `throttle`: enforced per shard rather than process-wide; `key_field`
+  supports `{{ field }}` substitution only.
+- `remap`, `sample`, and `throttle` reject unknown options rather than
+  ignoring them.
 
 ## Sinks
 
@@ -431,13 +688,14 @@ payload column:
 |---|---|---|---|
 | `source` | string | - | Field name looked up in the incoming record. |
 | `target_column` | string | `source` | ClickHouse column name; omit for no aliasing. |
-| `type` | string | `"string"` | `"string"` \| `"int64"` \| `"bool"`. |
+| `type` | string | `"string"` | `"string"` \| `"int64"` \| `"float64"` \| `"bool"`. A `"float64"` column also accepts integer fields. |
 | `encoding` | string | `"json"` | Only applies to `"string"` columns; controls how a non-string field value is coerced to text (`"text"` \| `"json"`). |
 
 On every insert, exactly one value is written per configured column to keep
 row alignment: a missing field or a type mismatch writes that type's zero
 value (empty string / `0` / `false`). Extra record fields not present in the
-schema are ignored.
+schema are ignored. Use a [`remap`](#remap) transform to convert a field to
+the column's type first, for example `.duration_ms = to_int!(.duration_ms)`.
 
 ### Backpressure and batching
 
@@ -638,6 +896,8 @@ Configuration loading rejects, at startup, before any listener is created:
   file.
 - A TLS-transport source without both `certificate` and `key`.
 - A missing, non-positive, or unsupported top-level `schema_version`.
+- Transform conditions and `remap` programs that do not compile, and
+  unknown or unsupported `remap`, `sample`, and `throttle` options.
 - Named component errors include their component path, for example
   `sources.otlp_in: ...`, `transforms.errors: ...`, or
   `sinks.traces: ...`.

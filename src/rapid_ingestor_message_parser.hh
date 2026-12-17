@@ -46,12 +46,32 @@ constexpr T byteswap_compat(T value) noexcept {
 }
 #endif
 
-enum class MsgPackType : uint8_t { Integer, String, Map, Array, Boolean };
+// Float values are big-endian IEEE-754 (4 or 8 bytes, the msgpack float
+// payload layout); Null carries an empty `val`. Both are produced by
+// transforms (see rapid_ingestor_vrl.hh).
+enum class MsgPackType : uint8_t { Integer, String, Map, Array, Boolean, Float, Null };
 
 struct MsgPackElement {
     MsgPackType type;
     std::string_view key;
     std::string_view val;
+    double as_float() const {
+        if (val.size() == 4) {
+            uint32_t bits;
+            std::memcpy(&bits, val.data(), sizeof(bits));
+            bits = __builtin_bswap32(bits);
+            float narrow;
+            std::memcpy(&narrow, &bits, sizeof(narrow));
+            return narrow;
+        }
+        if (val.size() != 8) return 0.0;
+        uint64_t bits;
+        std::memcpy(&bits, val.data(), sizeof(bits));
+        bits = __builtin_bswap64(bits);
+        double wide;
+        std::memcpy(&wide, &bits, sizeof(wide));
+        return wide;
+    }
     int64_t as_int() const {
         if (val.size() == 1) return static_cast<int8_t>(val[0]);
 #if __cplusplus >= 202302L

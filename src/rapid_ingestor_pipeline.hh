@@ -31,6 +31,7 @@ struct ComponentMetricsHandle {
 		uint64_t records_matched = 0;
 		uint64_t records_dropped = 0;
 		uint64_t records_emitted = 0;
+		uint64_t processing_errors = 0;
 		uint64_t rows_inserted = 0;
 		uint64_t flushes = 0;
 		uint64_t flush_failures = 0;
@@ -106,55 +107,6 @@ using PipelineProcessFn = void (*)(PipelineExecutionPlan&, size_t, void*,
 using PluginProcessFn = void (*)(
 	void*, const InternalRecordView&, const PluginContext&);
 using PluginBindFn = void (*)(void*, const PluginContext&);
-
-struct PipelineStringFilter {
-	std::string field;
-	std::string expected;
-	int64_t expected_integer = 0;
-	bool expected_boolean = false;
-	PipelineFilterValueKind kind = PipelineFilterValueKind::String;
-
-	bool matches(const StackLogFrame& frame) const {
-		auto value = frame.find(field);
-		if (!value) {
-			return false;
-		}
-		switch (kind) {
-			case PipelineFilterValueKind::String:
-				return value->type == MsgPackType::String && value->val == expected;
-			case PipelineFilterValueKind::Integer:
-				return value->type == MsgPackType::Integer &&
-					value->as_int() == expected_integer;
-			case PipelineFilterValueKind::Boolean:
-				return value->type == MsgPackType::Boolean &&
-					!value->val.empty() && (value->val[0] != 0) == expected_boolean;
-		}
-		return false;
-	}
-};
-
-struct PipelineRoute {
-	std::vector<PipelineRouteRule> rules;
-
-	bool matches(const PipelineRouteRule& rule,
-		const StackLogFrame& frame) const {
-		auto value = frame.find(rule.field);
-		if (!value) {
-			return false;
-		}
-		switch (rule.kind) {
-			case PipelineFilterValueKind::String:
-				return value->type == MsgPackType::String && value->val == rule.equals;
-			case PipelineFilterValueKind::Integer:
-				return value->type == MsgPackType::Integer &&
-					value->as_int() == rule.integer;
-			case PipelineFilterValueKind::Boolean:
-				return value->type == MsgPackType::Boolean &&
-					!value->val.empty() && (value->val[0] != 0) == rule.boolean;
-		}
-		return false;
-	}
-};
 
 class PipelineComponentRegistry {
 public:
@@ -343,6 +295,34 @@ public:
 		}
 	}
 
+	// Delivers to consumers of the default (unnamed) output only. Used by
+	// transforms that also have named ports, so that a record which arrived
+	// carrying another component's port tag cannot leak onto them.
+	void emitDefault(size_t source, std::string_view tag,
+		const StackLogFrame& frame) {
+		auto& node = _nodes[source];
+		for (auto edge_index : node.untagged_outputs) {
+			if (node.metrics) ++node.metrics->records_emitted;
+			dispatch(node.outputs[edge_index].target, tag, frame);
+		}
+	}
+
+	// Delivers to consumers of one named port only, and returns how many
+	// received the record.
+	size_t emitPort(size_t source, std::string_view port_tag,
+		const StackLogFrame& frame) {
+		auto& node = _nodes[source];
+		auto tagged = node.outputs_by_tag.find(port_tag);
+		if (tagged == node.outputs_by_tag.end()) {
+			return 0;
+		}
+		for (auto edge_index : tagged->second) {
+			if (node.metrics) ++node.metrics->records_emitted;
+			dispatch(node.outputs[edge_index].target, port_tag, frame);
+		}
+		return tagged->second.size();
+	}
+
 	void indexTaggedEdge(size_t source, std::string tag) {
 		auto& node = _nodes[source];
 		node.outputs_by_tag[std::move(tag)].push_back(
@@ -409,5 +389,9 @@ private:
 	static const PipelineComponentRegistry& defaultComponents();
 	static const PipelinePortRegistry& defaultPorts();
 };
+
+// Registers the built-in filter, route, remap, sample and throttle
+// transforms.
+void registerBuiltinTransforms(PipelineComponentRegistry& registry);
 
 } // namespace RapidIngestor

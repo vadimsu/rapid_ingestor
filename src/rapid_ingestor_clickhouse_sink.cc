@@ -2,6 +2,8 @@
 #include "rapid_ingestor_clickhouse_sink.hh"
 #include <span>
 #include <charconv>
+#include <cmath>
+#include <cstring>
 #include "rapid_ingestor_pipeline.hh"
 #include <seastar/core/sleep.hh>
 #include <seastar/core/smp.hh>
@@ -73,6 +75,7 @@ inline FieldEncoding parseFieldEncoding(const seastar::sstring& encoding, FieldE
 inline CHColumnType parseCHColumnType(const seastar::sstring& type) {
 	if (type == "int64" || type == "Int64") return CHColumnType::Int64;
 	if (type == "bool" || type == "Bool") return CHColumnType::Bool;
+	if (type == "float64" || type == "Float64") return CHColumnType::Float64;
 	if (!type.empty() && type != "string" && type != "String") {
 		fmt::print("Unknown ClickHouse column type '{}', defaulting to String\n", type);
 	}
@@ -83,6 +86,7 @@ inline seastar::sstring chWireTypeName(CHColumnType type) {
 	switch (type) {
 		case CHColumnType::Int64: return seastar::sstring("Int64");
 		case CHColumnType::Bool: return seastar::sstring("UInt8");
+		case CHColumnType::Float64: return seastar::sstring("Float64");
 		default: return seastar::sstring("String");
 	}
 }
@@ -165,6 +169,20 @@ inline void encodeValueAsJson(std::string& out, const MsgPackElement& elem) {
 			detail::appendChar(out, '}');
 			break;
 		}
+		case MsgPackType::Boolean:
+			out += (!elem.val.empty() && elem.val[0] != 0) ? "true" : "false";
+			break;
+		case MsgPackType::Float: {
+			const double value = elem.as_float();
+			if (!std::isfinite(value)) {
+				out += "null";
+				break;
+			}
+			char buf[32];
+			auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), value);
+			out.append(buf, ptr - buf);
+			break;
+		}
 		default:
 			out += "null";
 	}
@@ -194,6 +212,12 @@ inline void encodeValueAsFlatText(std::string& out, const MsgPackElement& elem) 
 			appendChar(out, '}');
 			break;
 		}
+		case MsgPackType::Boolean:
+			out += (!elem.val.empty() && elem.val[0] != 0) ? "true" : "false";
+			break;
+		case MsgPackType::Float:
+			out += Vrl::formatFloat(elem.as_float());
+			break;
 		default:
 			out.append(elem.val.data(), elem.val.size());
 	}
@@ -672,6 +696,18 @@ void ClickHouseSink::addColumns(const StackLogFrame& frame) {
 				detail::appendChar(buf, static_cast<char>(b));
 				break;
 			}
+			case CHColumnType::Float64: {
+				double value = 0.0; // missing or type mismatch
+				if (opt_elem && opt_elem->type == MsgPackType::Float) {
+					value = opt_elem->as_float();
+				} else if (opt_elem && opt_elem->type == MsgPackType::Integer) {
+					value = static_cast<double>(opt_elem->as_int());
+				}
+				uint64_t bits;
+				std::memcpy(&bits, &value, sizeof(bits));
+				ClickHouseNative::putUInt64(buf, bits);
+				break;
+			}
 		}
 		bytes_added += buf.size() - before;
 	}
@@ -729,6 +765,11 @@ seastar::future<> ClickHouseSink::flush() {
 						case CHColumnType::Bool:
 							pending.columns.push_back(ClickHouseNative::makePrebakedBoolColumn(
 								seastar::sstring(col.target), std::move(col.buffers[idx])));
+							break;
+						case CHColumnType::Float64:
+							pending.columns.push_back(ClickHouseNative::makePrebakedRawColumn(
+								seastar::sstring(col.target), seastar::sstring("Float64"),
+								std::move(col.buffers[idx])));
 							break;
 					}
 					col.buffers[idx] = {};
@@ -810,6 +851,11 @@ seastar::future<> ClickHouseSink::flush() {
 				case CHColumnType::Bool:
 					batch->columns.push_back(ClickHouseNative::makePrebakedBoolColumn(
 						seastar::sstring(col.target), std::move(col.buffers[idx])));
+					break;
+				case CHColumnType::Float64:
+					batch->columns.push_back(ClickHouseNative::makePrebakedRawColumn(
+						seastar::sstring(col.target), seastar::sstring("Float64"),
+						std::move(col.buffers[idx])));
 					break;
 			}
 			col.buffers[idx] = {};

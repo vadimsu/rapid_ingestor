@@ -15,6 +15,7 @@
 #include <unordered_map>
 #include <vector>
 #include "nlohmann/json.hpp"
+#include "rapid_ingestor_transforms.hh"
 #include "seastar/core/file.hh"
 #include "seastar/core/thread.hh"
 
@@ -447,47 +448,35 @@ namespace RapidIngestor{
 		        		return ports;
 		        	}
 
-		        	static PipelineRouteRule route_rule_value(
-		        		const std::string& name, const nlohmann::json& value) {
-		        		if (!value.is_object()) {
-		        			throw std::invalid_argument(fmt::format(
-		        				"route '{}' must be an object", name));
-		        		}
-		        		auto condition = value.find("condition");
-		        		const auto& predicate =
-		        			condition != value.end() ? *condition : value;
-		        		if (!predicate.is_object()) {
-		        			throw std::invalid_argument(fmt::format(
-		        				"route '{}' condition must be an object", name));
-		        		}
-		        		auto field = string_value(predicate, "field");
-		        		if (field.empty()) {
-		        			throw std::invalid_argument(fmt::format(
-		        				"route '{}' requires field", name));
-		        		}
-		        		auto equals = predicate.find("equals");
-		        		if (equals == predicate.end()) {
-		        			throw std::invalid_argument(fmt::format(
-		        				"route '{}' requires equals", name));
-		        		}
-		        		PipelineRouteRule rule;
-		        		rule.name = name;
-		        		rule.field = field;
-		        		if (equals->is_string()) {
-		        			rule.equals = equals->get<std::string>();
-		        		} else if (equals->is_number_integer()) {
-		        			rule.kind = PipelineFilterValueKind::Integer;
-		        			rule.integer = equals->get<int64_t>();
-		        		} else if (equals->is_boolean()) {
-		        			rule.kind = PipelineFilterValueKind::Boolean;
-		        			rule.boolean = equals->get<bool>();
-		        		} else {
-		        			throw std::invalid_argument(fmt::format(
-		        				"route '{}' equals must be a string, integer, or boolean",
-		        				name));
-		        		}
-		        		return rule;
-		        	}
+			// True when `predicate` is the single-equality form
+			// ({"field": ..., "equals": ...}), which is also mirrored into the
+			// typed PipelineComponent fields used by components built in code.
+			static bool simple_equality(const nlohmann::json& predicate,
+				PipelineRouteRule& rule) {
+				if (!predicate.is_object() || predicate.size() != 2) {
+					return false;
+				}
+				auto field = predicate.find("field");
+				auto equals = predicate.find("equals");
+				if (field == predicate.end() || equals == predicate.end() ||
+					!field->is_string()) {
+					return false;
+				}
+				if (equals->is_string()) {
+					rule.kind = PipelineFilterValueKind::String;
+					rule.equals = equals->get<std::string>();
+				} else if (equals->is_number_integer()) {
+					rule.kind = PipelineFilterValueKind::Integer;
+					rule.integer = equals->get<int64_t>();
+				} else if (equals->is_boolean()) {
+					rule.kind = PipelineFilterValueKind::Boolean;
+					rule.boolean = equals->get<bool>();
+				} else {
+					return false;
+				}
+				rule.field = field->get<std::string>();
+				return true;
+			}
 
                 static std::vector<SinkColumn> sink_columns_value(
                         const nlohmann::json& object) {
@@ -525,7 +514,8 @@ namespace RapidIngestor{
 					}
 					if (column.type != "string" && column.type != "String" &&
 						column.type != "int64" && column.type != "Int64" &&
-						column.type != "bool" && column.type != "Bool") {
+						column.type != "bool" && column.type != "Bool" &&
+						column.type != "float64" && column.type != "Float64") {
 						throw std::invalid_argument(fmt::format(
 							"sink columns[{}].type '{}' is unsupported",
 							index, column.type));
@@ -781,53 +771,38 @@ throw std::invalid_argument(
 		        			}
 		        			PipelineComponent component{id, type, inputs_value(value)};
                         component.plugin_config = value;
-		        			if (type == "route") {
-		        				auto routes = value.find("routes");
-		        				if (routes == value.end() || !routes->is_object() ||
-		        					routes->empty()) {
-		        					throw std::invalid_argument(fmt::format(
-		        						"route '{}' requires a non-empty routes object", id));
-		        				}
-		        				for (const auto& [name, route] : routes->items()) {
-		        						auto rule = route_rule_value(name, route);
-		        						rule.tag = fmt::format("route.{}", name);
-		        						component.route_rules.push_back(std::move(rule));
-		        					component.output_ports.emplace_back(
-		        						name, fmt::format("route.{}", name));
-		        				}
-		        			}
-		        			if (type == "filter") {
-		        				auto condition = value.find("condition");
-		        				if (condition == value.end() || !condition->is_object()) {
-		        					throw std::invalid_argument(fmt::format(
-		        						"filter '{}' requires an object condition", id));
-		        				}
-		        				component.filter_field = string_value(*condition, "field");
-		        				if (component.filter_field.empty()) {
-		        					throw std::invalid_argument(fmt::format(
-		        						"filter '{}' requires condition.field", id));
-		        				}
-		        				auto equals = condition->find("equals");
-		        				if (equals == condition->end()) {
-		        						throw std::invalid_argument(fmt::format(
-		        							"filter '{}' requires condition.equals", id));
-		        				}
-		        				if (equals->is_string()) {
-		        						component.filter_equals = equals->get<std::string>();
-		        				} else if (equals->is_number_integer()) {
-		        						component.filter_kind =
-		        							PipelineFilterValueKind::Integer;
-		        						component.filter_integer = equals->get<int64_t>();
-		        				} else if (equals->is_boolean()) {
-		        						component.filter_kind =
-		        							PipelineFilterValueKind::Boolean;
-		        						component.filter_boolean = equals->get<bool>();
-		        				} else {
-		        						throw std::invalid_argument(fmt::format(
-		        							"filter '{}' condition.equals must be a string, integer, or boolean",
-		        							id));
-		        				}
-		        			}
+						for (auto& [name, tag] : describeTransform(type, value)) {
+							component.output_ports.emplace_back(name, tag);
+						}
+						if (type == "route") {
+							const auto& routes = value.contains("route")
+								? value["route"] : value["routes"];
+							std::vector<PipelineRouteRule> rules;
+							for (const auto& [name, route] : routes.items()) {
+								PipelineRouteRule rule;
+								rule.name = name;
+								rule.tag = fmt::format("route.{}", name);
+								const bool wrapped = route.is_object() &&
+									route.contains("condition");
+								if (!simple_equality(
+									wrapped ? route["condition"] : route, rule)) {
+									rules.clear();
+									break;
+								}
+								rules.push_back(std::move(rule));
+							}
+							component.route_rules = std::move(rules);
+						}
+						if (type == "filter") {
+							PipelineRouteRule rule;
+							if (simple_equality(value["condition"], rule)) {
+								component.filter_field = rule.field;
+								component.filter_equals = rule.equals;
+								component.filter_integer = rule.integer;
+								component.filter_boolean = rule.boolean;
+								component.filter_kind = rule.kind;
+							}
+						}
 		        			_pipeline.add(std::move(component));
 					} catch (const std::exception& e) {
 						throw std::invalid_argument(fmt::format(

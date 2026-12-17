@@ -1,9 +1,14 @@
 #include "rapid_ingestor_pipeline.hh"
 
 #include <algorithm>
+#include <chrono>
 #include <functional>
 #include <stdexcept>
 #include <unordered_set>
+
+#include <seastar/core/lowres_clock.hh>
+
+#include "rapid_ingestor_transforms.hh"
 
 namespace RapidIngestor {
 
@@ -123,6 +128,8 @@ void ComponentMetricsRegistry::registerComponent(std::string_view component,
 			[value = value.get()] { return value->counters.records_dropped; }));
 		definitions.push_back(seastar::metrics::make_counter("records_emitted_total",
 			[value = value.get()] { return value->counters.records_emitted; }));
+		definitions.push_back(seastar::metrics::make_counter("processing_errors_total",
+			[value = value.get()] { return value->counters.processing_errors; }));
 	}
 	value->metrics.add_group(group, std::move(definitions));
 	_entries.emplace(component, std::move(value));
@@ -278,8 +285,8 @@ void forward_pipeline_record(PipelineExecutionPlan& plan, size_t node,
 
 void filter_pipeline_record(PipelineExecutionPlan& plan, size_t node,
 	void* raw_state, std::string_view tag, const StackLogFrame& frame) {
-	auto* state = static_cast<const PipelineStringFilter*>(raw_state);
-	if (state->matches(frame)) {
+	auto* filter = static_cast<FilterTransform*>(raw_state);
+	if (filter->matches(frame)) {
 		if (auto* metrics = plan.metrics(node)) ++metrics->records_matched;
 		plan.emit(node, tag, frame);
 	} else if (auto* metrics = plan.metrics(node)) {
@@ -289,17 +296,90 @@ void filter_pipeline_record(PipelineExecutionPlan& plan, size_t node,
 
 void route_pipeline_record(PipelineExecutionPlan& plan, size_t node,
 	void* raw_state, std::string_view, const StackLogFrame& frame) {
-	auto* route = static_cast<const PipelineRoute*>(raw_state);
+	auto* route = static_cast<RouteTransform*>(raw_state);
+	route->arena.reset();
 	bool matched = false;
-	for (const auto& rule : route->rules) {
-		if (route->matches(rule, frame)) {
+	for (const auto& candidate : route->routes) {
+		if (candidate.condition.check(frame, route->arena)) {
 			if (auto* metrics = plan.metrics(node)) ++metrics->records_matched;
-			plan.emit(node, rule.tag, frame);
+			plan.emit(node, candidate.tag, frame);
 			matched = true;
 		}
 	}
-	if (!matched) {
+	if (matched) {
+		return;
+	}
+	if (!route->reroute_unmatched ||
+		plan.emitPort(node, RouteTransform::UNMATCHED_TAG, frame) == 0) {
 		if (auto* metrics = plan.metrics(node)) ++metrics->records_dropped;
+	}
+}
+
+void remap_pipeline_record(PipelineExecutionPlan& plan, size_t node,
+	void* raw_state, std::string_view tag, const StackLogFrame& frame) {
+	auto* remap = static_cast<RemapTransform*>(raw_state);
+	remap->arena.reset();
+	// The program edits a copy of the field index; field values are not
+	// copied. The untouched `frame` is what a failed record is forwarded as.
+	StackLogFrame work = frame;
+	switch (remap->program.run(work, remap->arena)) {
+		case Vrl::Outcome::Ok:
+			if (auto* metrics = plan.metrics(node)) ++metrics->records_matched;
+			plan.emitDefault(node, tag, work);
+			return;
+		case Vrl::Outcome::Error:
+			if (auto* metrics = plan.metrics(node)) ++metrics->processing_errors;
+			if (!remap->drop_on_error) {
+				plan.emitDefault(node, tag, frame);
+				return;
+			}
+			break;
+		case Vrl::Outcome::Abort:
+			if (!remap->drop_on_abort) {
+				plan.emitDefault(node, tag, frame);
+				return;
+			}
+			break;
+	}
+	if (auto* metrics = plan.metrics(node)) ++metrics->records_dropped;
+	if (remap->reroute_dropped) {
+		plan.emitPort(node, RemapTransform::DROPPED_TAG, frame);
+	}
+}
+
+void sample_pipeline_record(PipelineExecutionPlan& plan, size_t node,
+	void* raw_state, std::string_view tag, const StackLogFrame& frame) {
+	auto* sample = static_cast<SampleTransform*>(raw_state);
+	switch (sample->decide(frame)) {
+		case SampleTransform::Decision::Excluded:
+			plan.emit(node, tag, frame);
+			return;
+		case SampleTransform::Decision::Sampled:
+			if (auto* metrics = plan.metrics(node)) ++metrics->records_matched;
+			if (sample->annotates()) {
+				StackLogFrame annotated = frame;
+				sample->annotate(annotated);
+				plan.emit(node, tag, annotated);
+			} else {
+				plan.emit(node, tag, frame);
+			}
+			return;
+		case SampleTransform::Decision::Dropped:
+			if (auto* metrics = plan.metrics(node)) ++metrics->records_dropped;
+			return;
+	}
+}
+
+void throttle_pipeline_record(PipelineExecutionPlan& plan, size_t node,
+	void* raw_state, std::string_view tag, const StackLogFrame& frame) {
+	auto* throttle = static_cast<ThrottleTransform*>(raw_state);
+	const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+		seastar::lowres_clock::now().time_since_epoch()).count();
+	if (throttle->admit(frame, static_cast<uint64_t>(now))) {
+		if (auto* metrics = plan.metrics(node)) ++metrics->records_matched;
+		plan.emit(node, tag, frame);
+	} else if (auto* metrics = plan.metrics(node)) {
+		++metrics->records_dropped;
 	}
 }
 
@@ -356,40 +436,115 @@ PipelineComponentRegistry::Instance clickhouse_factory(
 		&clickhouse_stop, &clickhouse_set_metrics};
 }
 
+template <typename Transform>
+PipelineComponentRegistry::Instance transform_instance(
+	PipelineProcessFn process, const PipelineComponent& component,
+	const nlohmann::json& config) {
+	Transform* state = nullptr;
+	try {
+		state = new Transform(config);
+	} catch (const std::exception& error) {
+		throw std::invalid_argument(fmt::format(
+			"transforms.{}: {}", component.id, error.what()));
+	}
+	std::shared_ptr<void> lifetime(state, [](void* value) {
+		delete static_cast<Transform*>(value);
+	});
+	return {process, state, std::move(lifetime),
+		nullptr, nullptr, nullptr, nullptr};
+}
+
+nlohmann::json equality_predicate(std::string_view field,
+	PipelineFilterValueKind kind, std::string_view text, int64_t integer,
+	bool boolean) {
+	nlohmann::json predicate = nlohmann::json::object();
+	predicate["field"] = std::string(field);
+	switch (kind) {
+		case PipelineFilterValueKind::String:
+			predicate["equals"] = std::string(text);
+			break;
+		case PipelineFilterValueKind::Integer:
+			predicate["equals"] = integer;
+			break;
+		case PipelineFilterValueKind::Boolean:
+			predicate["equals"] = boolean;
+			break;
+	}
+	return predicate;
+}
+
+bool has_option(const PipelineComponent& component, const char* key) {
+	return component.plugin_config.is_object() &&
+		component.plugin_config.contains(key);
+}
+
+// Components parsed from a configuration file carry their JSON; components
+// assembled in code describe a single equality through the typed fields.
 PipelineComponentRegistry::Instance filter_factory(
 	const PipelineComponent& component, const Sink*) {
+	if (has_option(component, "condition")) {
+		return transform_instance<FilterTransform>(
+			&filter_pipeline_record, component, component.plugin_config);
+	}
 	if (component.filter_field.empty()) {
 		throw std::invalid_argument(fmt::format(
 			"filter '{}' has no field predicate", component.id));
 	}
-	auto* state = new PipelineStringFilter{
-		std::string(component.filter_field),
-		std::string(component.filter_equals),
-		component.filter_integer,
-		component.filter_boolean,
-		component.filter_kind};
-	std::shared_ptr<void> lifetime(state, [](void* value) {
-		delete static_cast<PipelineStringFilter*>(value);
-	});
-	return {&filter_pipeline_record, state, std::move(lifetime),
-		nullptr, nullptr, nullptr, nullptr};
+	nlohmann::json config = nlohmann::json::object();
+	config["condition"] = equality_predicate(component.filter_field,
+		component.filter_kind, component.filter_equals,
+		component.filter_integer, component.filter_boolean);
+	return transform_instance<FilterTransform>(
+		&filter_pipeline_record, component, config);
 }
 
 PipelineComponentRegistry::Instance route_factory(
 	const PipelineComponent& component, const Sink*) {
+	if (has_option(component, "route") || has_option(component, "routes")) {
+		return transform_instance<RouteTransform>(
+			&route_pipeline_record, component, component.plugin_config);
+	}
 	if (component.route_rules.empty()) {
 		throw std::invalid_argument(fmt::format(
 			"route '{}' has no route rules", component.id));
 	}
-	auto* state = new PipelineRoute{component.route_rules};
-	std::shared_ptr<void> lifetime(state, [](void* value) {
-		delete static_cast<PipelineRoute*>(value);
-	});
-	return {&route_pipeline_record, state, std::move(lifetime),
-		nullptr, nullptr, nullptr, nullptr};
+	nlohmann::json config = nlohmann::json::object();
+	for (const auto& rule : component.route_rules) {
+		config["route"][std::string(std::string_view(rule.name))] =
+			equality_predicate(
+			rule.field, rule.kind, rule.equals, rule.integer, rule.boolean);
+	}
+	return transform_instance<RouteTransform>(
+		&route_pipeline_record, component, config);
+}
+
+PipelineComponentRegistry::Instance remap_factory(
+	const PipelineComponent& component, const Sink*) {
+	return transform_instance<RemapTransform>(
+		&remap_pipeline_record, component, component.plugin_config);
+}
+
+PipelineComponentRegistry::Instance sample_factory(
+	const PipelineComponent& component, const Sink*) {
+	return transform_instance<SampleTransform>(
+		&sample_pipeline_record, component, component.plugin_config);
+}
+
+PipelineComponentRegistry::Instance throttle_factory(
+	const PipelineComponent& component, const Sink*) {
+	return transform_instance<ThrottleTransform>(
+		&throttle_pipeline_record, component, component.plugin_config);
 }
 
 } // namespace
+
+void registerBuiltinTransforms(PipelineComponentRegistry& registry) {
+	registry.registerFactory("filter", &filter_factory);
+	registry.registerFactory("route", &route_factory);
+	registry.registerFactory("remap", &remap_factory);
+	registry.registerFactory("sample", &sample_factory);
+	registry.registerFactory("throttle", &throttle_factory);
+}
 
 PipelineRouter::PipelineRouter(std::vector<Sink> sinks, PipelineGraph graph,
 	seastar::sstring source_id,
@@ -585,8 +740,7 @@ const PipelineComponentRegistry& PipelineRouter::defaultComponents() {
 	static const auto registry = [] {
 		PipelineComponentRegistry value;
 		value.registerFactory("clickhouse", &clickhouse_factory);
-		value.registerFactory("filter", &filter_factory);
-		value.registerFactory("route", &route_factory);
+		registerBuiltinTransforms(value);
 		value.registerType("otel", &forward_pipeline_record);
 		value.registerType("opentelemetry", &forward_pipeline_record);
 		value.registerType("forward", &forward_pipeline_record);

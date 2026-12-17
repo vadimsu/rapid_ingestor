@@ -4,7 +4,8 @@ A high-throughput, low-overhead telemetry collector built on
 [Seastar](https://seastar.io/) (share-nothing, thread-per-core, zero-copy
 I/O). It accepts the Fluent Forward protocol and OTLP/gRPC (traces, metrics,
 logs), optionally transforms records through a small compiled pipeline
-(`filter`, `route`), and writes them into ClickHouse over its native TCP
+(`filter`, `route`, `remap`, `sample`, `throttle`), and writes them into
+ClickHouse over its native TCP
 protocol. See [architecture.md](architecture.md) for the full design
 rationale and internals.
 
@@ -230,7 +231,8 @@ the production invocation used for comparison.
 The collector accepts a legacy flat-array configuration and a named,
 Vector-style graph configuration (`sources` / `transforms` / `sinks` wired
 together with `inputs` references). It supports Fluent Forward and
-OpenTelemetry/gRPC sources, synchronous `filter`/`route` transforms, a
+OpenTelemetry/gRPC sources, synchronous Vector-style transforms (`filter`,
+`route`, `remap`, `sample`, `throttle`) driven by a compiled subset of VRL, a
 ClickHouse sink with single-column and multi-column serialization modes,
 TLS/mutual TLS, credential injection, byte-based backpressure/batching, a
 persistent on-disk spill queue, and an opt-in internal metrics +

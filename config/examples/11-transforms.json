@@ -1,0 +1,112 @@
+{
+  "schema_version": 1,
+  "_comment": "Transform capabilities on OTLP records: a VRL filter, a remap that renames, adds and removes fields, a route with a default (_unmatched) output, per-service rate limiting, and trace-coherent sampling. Works with the fields emitted by otel_traffic_gen.",
+  "sources": {
+    "otlp_in": {
+      "type": "opentelemetry",
+      "grpc": {
+        "address": "127.0.0.1:4317"
+      }
+    }
+  },
+  "transforms": {
+    "drop_debug_logs": {
+      "type": "filter",
+      "inputs": ["otlp_in.logs"],
+      "condition": ".severity != \"DEBUG\" && exists(.\"service.name\")"
+    },
+    "shape_logs": {
+      "type": "remap",
+      "inputs": ["drop_debug_logs"],
+      "source": ".service = del(.\"service.name\")\n.is_error = .severity == \"ERROR\" || .severity == \"FATAL\"\n.body_bytes = length(string!(.log_body))\ndel(.payload)",
+      "drop_on_error": true,
+      "reroute_dropped": true
+    },
+    "logs_by_severity": {
+      "type": "route",
+      "inputs": ["shape_logs"],
+      "route": {
+        "errors": ".is_error == true"
+      }
+    },
+    "limit_routine_logs": {
+      "type": "throttle",
+      "inputs": ["logs_by_severity._unmatched"],
+      "threshold": 1000,
+      "window_secs": 1,
+      "key_field": "{{ service }}"
+    },
+    "sample_traces": {
+      "type": "sample",
+      "inputs": ["otlp_in.traces"],
+      "rate": 10,
+      "key_field": "trace_id",
+      "exclude": {
+        "field": "status",
+        "equals": "ERROR"
+      }
+    },
+    "production_metrics": {
+      "type": "filter",
+      "inputs": ["otlp_in.metrics"],
+      "condition": {
+        "all": [
+          { "field": "environment", "not_equals": "test" },
+          { "field": "metric_name", "exists": true }
+        ]
+      }
+    }
+  },
+  "sinks": {
+    "error_logs": {
+      "type": "clickhouse",
+      "inputs": ["logs_by_severity.errors"],
+      "table": "otel_error_logs",
+      "columns": [
+        { "source": "service", "target_column": "service", "type": "string" },
+        { "source": "severity", "target_column": "severity", "type": "string" },
+        { "source": "log_body", "target_column": "log_body", "type": "string" },
+        { "source": "body_bytes", "target_column": "body_bytes", "type": "int64" },
+        { "source": "trace_id", "target_column": "trace_id", "type": "string" }
+      ]
+    },
+    "routine_logs": {
+      "type": "clickhouse",
+      "inputs": ["limit_routine_logs"],
+      "table": "otel_routine_logs",
+      "columns": [
+        { "source": "service", "target_column": "service", "type": "string" },
+        { "source": "severity", "target_column": "severity", "type": "string" },
+        { "source": "log_body", "target_column": "log_body", "type": "string" }
+      ]
+    },
+    "rejected_logs": {
+      "type": "clickhouse",
+      "inputs": ["shape_logs.dropped"],
+      "table": "otel_rejected_logs",
+      "mode": "json"
+    },
+    "traces": {
+      "type": "clickhouse",
+      "inputs": ["sample_traces"],
+      "table": "otel_sampled_traces",
+      "columns": [
+        { "source": "service.name", "target_column": "service_name", "type": "string" },
+        { "source": "trace_id", "target_column": "trace_id", "type": "string" },
+        { "source": "span_id", "target_column": "span_id", "type": "string" },
+        { "source": "status", "target_column": "status", "type": "string" },
+        { "source": "sample_rate", "target_column": "sample_rate", "type": "string" }
+      ]
+    },
+    "metrics": {
+      "type": "clickhouse",
+      "inputs": ["production_metrics"],
+      "table": "otel_metrics",
+      "columns": [
+        { "source": "service.name", "target_column": "service_name", "type": "string" },
+        { "source": "environment", "target_column": "environment", "type": "string" },
+        { "source": "metric_name", "target_column": "metric_name", "type": "string" }
+      ]
+    }
+  }
+}
