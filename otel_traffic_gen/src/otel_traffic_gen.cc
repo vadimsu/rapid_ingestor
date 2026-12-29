@@ -107,8 +107,13 @@ std::string make_request_payload(Signal signal, std::string severity) {
             span->set_name("otel-traffic-generator");
             span->set_start_time_unix_nano(1);
             span->set_end_time_unix_nano(2);
-            span->mutable_status()->set_code(
-                opentelemetry::proto::trace::v1::Status::STATUS_CODE_OK);
+	    if(severity == "ERROR"){
+		span->mutable_status()->set_code(
+				opentelemetry::proto::trace::v1::Status::STATUS_CODE_ERROR);
+	    }else{
+	            span->mutable_status()->set_code(
+		        opentelemetry::proto::trace::v1::Status::STATUS_CODE_OK);
+	    }
             span->mutable_status()->set_message("traffic generator span");
             if (!request.SerializeToString(&payload)) {
                 throw std::runtime_error("failed to serialize trace payload");
