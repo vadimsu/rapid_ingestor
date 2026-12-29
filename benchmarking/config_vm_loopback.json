@@ -94,6 +94,11 @@
 			"window_secs": 1,
 			"key_field": "{{ service }}"
 		},
+		"limit_routine_logs_unmatched_filtered":{
+			"type":"remap",
+			"inputs":["limit_routine_logs_unmatched"],
+			"source":"del(.is_info1)\ndel(.is_trace1)\ndel(.is_error1)\ndel(.is_debug1)\ndel(.is_warn)"
+		},
 		"limit_routine_logs_trace": {
 			"type": "throttle",
 			"inputs": ["logs_by_severity.traces"],
@@ -118,7 +123,7 @@
 		"limit_routine_logs_error": {
 			"type": "throttle",
 			"inputs": ["logs_by_severity.errors"],
-			"threshold": 1000,
+			"threshold": 1000000,
 			"window_secs": 1,
 			"key_field": "{{ service }}"
 		},
@@ -161,8 +166,8 @@
 		},
 		"clickhouse_otel_limit_routine_logs_unmatched":{
 			"type":"clickhouse",
-			"inputs":["limit_routine_logs_unmatched"],
-			"database_table":"limit_routine_logs_unmatched",
+			"inputs":["limit_routine_logs_unmatched_filtered"],
+			"database_table":"limit_routine_logs_unmatched_filtered",
 			"mode":"raw_text",
 			"host":"127.0.0.1",
 			"port":9000,
