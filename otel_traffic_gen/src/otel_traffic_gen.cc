@@ -93,7 +93,7 @@ void add_resource_attributes(
     environment->mutable_value()->set_string_value("test");
 }
 
-std::string make_request_payload(Signal signal) {
+std::string make_request_payload(Signal signal, std::string severity) {
     std::string payload;
     switch (signal) {
         case Signal::Traces: {
@@ -137,9 +137,30 @@ std::string make_request_payload(Signal signal) {
             auto* log = scope_logs->add_log_records();
             log->set_time_unix_nano(1);
             log->mutable_body()->set_string_value("rapid-ingestor OTLP traffic generator");
-            log->set_severity_text("ERROR");
-            log->set_severity_number(
-                opentelemetry::proto::logs::v1::SEVERITY_NUMBER_ERROR);
+            log->set_severity_text(severity);
+
+	    if (severity == "TRACE"){
+		log->set_severity_number(
+		        opentelemetry::proto::logs::v1::SEVERITY_NUMBER_TRACE);
+	    }else if (severity == "DEBUG"){
+		log->set_severity_number(
+		        opentelemetry::proto::logs::v1::SEVERITY_NUMBER_DEBUG);
+	    }else if (severity == "INFO"){
+		log->set_severity_number(
+		        opentelemetry::proto::logs::v1::SEVERITY_NUMBER_INFO);
+	    }else if(severity == "WARN"){
+		log->set_severity_number(
+		        opentelemetry::proto::logs::v1::SEVERITY_NUMBER_WARN);
+	    }else if (severity == "ERROR"){
+		log->set_severity_number(
+		        opentelemetry::proto::logs::v1::SEVERITY_NUMBER_ERROR);
+	    }else if (severity == "FATAL"){
+		log->set_severity_number(
+		        opentelemetry::proto::logs::v1::SEVERITY_NUMBER_FATAL);
+	    }else{
+		log->set_severity_number(
+		        opentelemetry::proto::logs::v1::SEVERITY_NUMBER_INFO);
+	    }
             log->set_trace_id(std::string(16, '\x03'));
             log->set_span_id(std::string(8, '\x04'));
             if (!request.SerializeToString(&payload)) {
@@ -215,7 +236,7 @@ public:
     Stats get_stats() const { return _stats; }
 
     seastar::future<> run(
-        seastar::socket_address target, Signal signal, unsigned connections,
+        seastar::socket_address target, Signal signal, std::string severity, unsigned connections,
         uint64_t batches, uint32_t rate,
         seastar::shared_ptr<seastar::tls::certificate_credentials> tls_credentials,
         seastar::sstring tls_server_name) {
@@ -223,14 +244,14 @@ public:
         futures.reserve(connections);
         for (unsigned i = 0; i < connections; ++i) {
             futures.push_back(run_connection(
-                target, signal, batches, rate, tls_credentials, tls_server_name));
+                target, signal, severity, batches, rate, tls_credentials, tls_server_name));
         }
         co_await seastar::when_all_succeed(std::move(futures));
     }
 
 private:
     seastar::future<> run_connection(
-        seastar::socket_address target, Signal signal,
+        seastar::socket_address target, Signal signal, std::string severity,
         uint64_t batches, uint32_t rate,
         seastar::shared_ptr<seastar::tls::certificate_credentials> tls_credentials,
         const seastar::sstring& tls_server_name) {
@@ -261,7 +282,7 @@ private:
             {NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS, 128}};
         nghttp2_submit_settings(session, NGHTTP2_FLAG_NONE, settings, 1);
 
-        auto payload = Payload{make_request_payload(signal)};
+        auto payload = Payload{make_request_payload(signal, severity)};
         auto path = path_for(signal);
         auto headers = std::vector<nghttp2_nv>{
             make_header(":method", "POST"),
@@ -354,6 +375,8 @@ int main(int argc, char** argv) {
         ("unix-path", bpo::value<seastar::sstring>()->default_value({}), "Unix socket path")
         ("signal", bpo::value<seastar::sstring>()->default_value("traces"),
             "OTLP signal: traces, metrics, or logs")
+	("severity", bpo::value<seastar::sstring>()->default_value("OK"),
+            "OTLP signal: traces/logs severity")
         ("connections", bpo::value<unsigned>()->default_value(1), "connections per core")
         ("batches", bpo::value<uint64_t>()->default_value(0), "batches per connection, 0 = unlimited")
         ("rate", bpo::value<uint32_t>()->default_value(0), "batches/sec/connection, 0 = unlimited")
@@ -379,6 +402,7 @@ int main(int argc, char** argv) {
             config["port"].as<uint16_t>(),
             config["unix-path"].as<seastar::sstring>());
         auto signal = parse_signal(config["signal"].as<seastar::sstring>());
+	auto severity = config["severity"].as<seastar::sstring>();
         auto connections = config["connections"].as<unsigned>();
         auto batches = config["batches"].as<uint64_t>();
         auto rate = config["rate"].as<uint32_t>();
@@ -426,9 +450,9 @@ int main(int argc, char** argv) {
         });
         stats_timer.arm_periodic(std::chrono::seconds(1));
         co_await workers->invoke_on_all(
-            [target, signal, connections, batches, rate,
+            [target, signal, severity, connections, batches, rate,
              tls_credentials, tls_server_name](Worker& worker) {
-                return worker.run(target, signal, connections, batches, rate,
+                return worker.run(target, signal, severity, connections, batches, rate,
                     tls_credentials, tls_server_name);
             });
         stats_timer.cancel();
