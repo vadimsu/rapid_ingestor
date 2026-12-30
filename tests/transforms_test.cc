@@ -494,7 +494,9 @@ void test_first_batch_functions() {
 		".rounded = round!(4.345, 2)\n"
 		".remainder = mod!(5, 2)\n"
 		".parsed_int = parse_int!(\"0x2a\")";
-	CHECK(remap(source, frame, arena) == Vrl::Outcome::Ok);
+	auto batch_program = Vrl::Program::compile(source);
+	const auto batch_result = batch_program.run(frame, arena);
+	CHECK(batch_result == Vrl::Outcome::Ok);
 	CHECK(is_text(frame, "trimmed", "foobar"));
 	CHECK(is_text(frame, "sliced", "foo"));
 	CHECK(is_text(frame, "truncated", "  fo..."));
@@ -527,6 +529,72 @@ void test_first_batch_functions() {
 		rounded->as_float() == 4.35);
 	CHECK(is_integer(frame, "remainder", 1));
 	CHECK(is_integer(frame, "parsed_int", 42));
+}
+
+void test_batch_two_functions() {
+	auto record = sample_record();
+	Vrl::Arena arena;
+	auto frame = record.frame;
+	const auto source =
+		".object_value = {\"a\": 1, \"shared\": \"old\"}\n"
+		".array_value = [\"one\", \"two\"]\n"
+		".encoded = encode_json!(.object_value)\n"
+		".merged = merge!(.object_value, {\"b\": 2, \"shared\": \"new\"})\n"
+		".replaced = replace!(\"banana\", \"a\", \"o\", count: 1)\n"
+		".parts = split!(\"one,two,three\", \",\", limit: 2)\n"
+		".joined = join!(.parts, \"|\")\n"
+		".keys = keys(.object_value)\n"
+		".values = values(.object_value)\n"
+		".pushed = push!(.array_value, \"three\")\n"
+		".appended = append!(.array_value, [\"three\", \"four\"])\n"
+		".compact = compact!([1, null, \"\", []])\n"
+		".flattened = flatten!({\"parent\":{\"child\":1},"
+			"\"keep\":{\"nested\":2}}, except: [\"keep\"])";
+	CHECK(remap(source, frame, arena) == Vrl::Outcome::Ok);
+	CHECK(is_text(frame, "encoded", "{\"a\":1,\"shared\":\"old\"}"));
+	CHECK(is_text(frame, "replaced", "bonana"));
+	CHECK(is_text(frame, "joined", "one|two,three"));
+	auto* keys = field(frame, "keys");
+	auto* values = field(frame, "values");
+	auto* pushed = field(frame, "pushed");
+	auto* appended = field(frame, "appended");
+	CHECK(keys && keys->type == MsgPackType::Array);
+	CHECK(values && values->type == MsgPackType::Array);
+	CHECK(pushed && pushed->type == MsgPackType::Array);
+	CHECK(appended && appended->type == MsgPackType::Array);
+	size_t count = 0;
+	CHECK(keys && MsgPackWalker::containerLength(keys->val, false, count) &&
+		count == 2);
+	CHECK(values && MsgPackWalker::containerLength(values->val, false, count) &&
+		count == 2);
+	CHECK(pushed && MsgPackWalker::containerLength(pushed->val, false, count) &&
+		count == 3);
+	CHECK(appended &&
+		MsgPackWalker::containerLength(appended->val, false, count) &&
+		count == 4);
+	auto* compact = field(frame, "compact");
+	CHECK(compact && compact->type == MsgPackType::Array &&
+		MsgPackWalker::containerLength(compact->val, false, count) &&
+		count == 1);
+	auto* flattened = field(frame, "flattened");
+	CHECK(flattened && flattened->type == MsgPackType::Map);
+	if (flattened && flattened->type == MsgPackType::Map) {
+		MsgPackElement child;
+		MsgPackElement keep;
+		CHECK(MsgPackWalker::findMapValue(
+			flattened->val, "parent.child", child));
+		CHECK(child.type == MsgPackType::Integer && child.as_int() == 1);
+		CHECK(MsgPackWalker::findMapValue(
+			flattened->val, "keep", keep));
+	}
+	auto* merged = field(frame, "merged");
+	CHECK(merged && merged->type == MsgPackType::Map);
+	if (merged && merged->type == MsgPackType::Map) {
+		auto object = parse_msgpack_map_zero_copy(merged->val);
+		CHECK(is_integer(object, "a", 1));
+		CHECK(is_integer(object, "b", 2));
+		CHECK(is_text(object, "shared", "new"));
+	}
 }
 
 void test_remap() {
@@ -603,7 +671,48 @@ void test_remap() {
 		CHECK(is_integer(frame, "n", -1));
 		CHECK(remap(".n = 1 / 0", frame, arena) == Vrl::Outcome::Error);
 	}
-	CHECK(rejects([] { Vrl::Program::compile(".a.b = 1"); }));
+	{
+		auto record = sample_record();
+		auto frame = record.frame;
+		CHECK(remap(
+			".parsed, .error = to_int(.status)\n"
+			".ok, .no_error = to_int(.attempts_text)",
+			frame, arena) == Vrl::Outcome::Ok);
+		CHECK(field(frame, "parsed") &&
+			field(frame, "parsed")->type == MsgPackType::Null);
+		CHECK(is_text(frame, "error", "to_int: the string is not an integer"));
+		CHECK(is_integer(frame, "ok", 17));
+		CHECK(field(frame, "no_error") &&
+			field(frame, "no_error")->type == MsgPackType::Null);
+	}
+	{
+		auto record = sample_record();
+		auto frame = record.frame;
+		auto program = Vrl::Program::compile(
+			".nested = {\"value\": 1, \"array\": [1, 2]}\n"
+			".nested.value = 7\n"
+			".nested.array[1] = 9\n"
+			".removed = del(.nested.value)");
+		const auto nested_result = program.run(frame, arena);
+		CHECK(nested_result == Vrl::Outcome::Ok);
+		auto* nested = field(frame, "nested");
+		CHECK(nested && nested->type == MsgPackType::Map);
+		if (nested && nested->type == MsgPackType::Map) {
+			auto object = parse_msgpack_map_zero_copy(nested->val);
+			MsgPackElement array;
+			CHECK(MsgPackWalker::findMapValue(
+				nested->val, "array", array));
+			if (array.type == MsgPackType::Array) {
+				MsgPackElement element;
+				CHECK(MsgPackWalker::findArrayValue(
+					array.val, 1, element));
+				CHECK(element.type == MsgPackType::Integer &&
+					element.as_int() == 9);
+			}
+			CHECK(!field(object, "value"));
+		}
+		CHECK(is_integer(frame, "removed", 7));
+	}
 	{
 		auto record = sample_record();
 		auto frame = record.frame;
@@ -755,6 +864,7 @@ int main() {
 	test_parsing_functions();
 	test_object_merge();
 	test_first_batch_functions();
+	test_batch_two_functions();
 	test_remap();
 	test_sample();
 	test_throttle();

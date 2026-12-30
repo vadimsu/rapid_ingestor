@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <cctype>
 #include <cmath>
 #include <cstring>
 #include <deque>
@@ -491,6 +492,35 @@ void appendJsonMsgPack(const nlohmann::json& value, std::string& out,
 	throw std::invalid_argument("unsupported JSON value");
 }
 
+void appendValueMsgPack(const Value& value, std::string& out) {
+	switch (value.kind) {
+		case Kind::Null:
+			out.push_back(static_cast<char>(0xc0));
+			return;
+		case Kind::Boolean:
+			out.push_back(static_cast<char>(
+				value.boolean ? 0xc3 : 0xc2));
+			return;
+		case Kind::Integer:
+			out.push_back(static_cast<char>(0xd3));
+			appendBigEndian(out, static_cast<uint64_t>(value.integer), 8);
+			return;
+		case Kind::Float: {
+			out.push_back(static_cast<char>(0xcb));
+			uint64_t bits = 0;
+			std::memcpy(&bits, &value.real, sizeof(bits));
+			appendBigEndian(out, bits, 8);
+			return;
+		}
+		case Kind::Bytes:
+			appendMsgPackString(value.bytes, out);
+			return;
+		case Kind::Opaque:
+			out.append(value.bytes.data(), value.bytes.size());
+			return;
+	}
+}
+
 size_t skipSpaces(std::string_view input, size_t pos) {
 	while (pos < input.size() &&
 		(input[pos] == ' ' || input[pos] == '\t')) {
@@ -683,11 +713,15 @@ enum class Op : uint8_t {
 	Merge,
 	Add, Sub, Mul, Div,
 	Call,        // fn; arguments in lists[first, first + count)
+	ObjectLiteral, // lists[first + 2 * i]: key, lists[first + 2 * i + 1]: value
+	ArrayLiteral,  // values in lists[first, first + count)
+	AssignCapture, // a: capture index, b: value
 	Local,       // a: local index, b: path index for an optional suffix
 	Del,         // a: top-level path
 	Assign,      // a: path, b: value
 	AssignLocal, // a: local index, b: value
 	MergeAssign, // a: path or NONE for the event root, b: object value
+	AssignRootValue, // b: object value replacing the event root
 	Rename,      // a: destination path, b: source path (`.a = del(.b)`)
 	AssignRoot,  // lists[first, first + 2 * count): {key constant, value} pairs
 	If,          // a: predicate, b: consequent, c: alternative or NONE
@@ -709,9 +743,11 @@ enum class Fn : uint8_t {
 	Get, Includes, Find,
 	Abs, Ceil, Floor, Round, Mod, ParseInt,
 	ParseJson, ParseKeyValue,
+	EncodeJson, MergeFunction, Replace, Split, Join,
+	Keys, Values, Push, Append, Compact, Flatten,
 };
 
-constexpr size_t MAX_FUNCTION_ARGS = 5;
+constexpr size_t MAX_FUNCTION_ARGS = 8;
 
 struct FunctionDef {
 	std::string_view name;
@@ -775,6 +811,23 @@ constexpr FunctionDef FUNCTIONS[] = {
 	{"parse_key_value", Fn::ParseKeyValue, 1, 5,
 		{"value", "key_value_delimiter", "field_delimiter", "whitespace",
 			"accept_standalone_key"}, StaticType::Other},
+	{"encode_json", Fn::EncodeJson, 1, 1, {"value"}, StaticType::Other},
+	{"merge", Fn::MergeFunction, 2, 3,
+		{"to", "from", "deep"}, StaticType::Other},
+	{"replace", Fn::Replace, 3, 4,
+		{"value", "pattern", "with", "count"}, StaticType::Other},
+	{"split", Fn::Split, 2, 3,
+		{"value", "pattern", "limit"}, StaticType::Other},
+	{"join", Fn::Join, 1, 2, {"value", "separator"}, StaticType::Other},
+	{"keys", Fn::Keys, 1, 1, {"value"}, StaticType::Other},
+	{"values", Fn::Values, 1, 1, {"value"}, StaticType::Other},
+	{"push", Fn::Push, 2, 2, {"value", "item"}, StaticType::Other},
+	{"append", Fn::Append, 2, 2, {"value", "items"}, StaticType::Other},
+	{"compact", Fn::Compact, 1, 7,
+		{"value", "recursive", "null", "string", "object",
+			"array", "nullish"}, StaticType::Other},
+	{"flatten", Fn::Flatten, 1, 3,
+		{"value", "separator", "except"}, StaticType::Other},
 };
 
 const FunctionDef* findFunction(std::string_view name) noexcept {
@@ -896,11 +949,21 @@ __attribute__((always_inline)) inline bool sameBytes(
 } // namespace
 
 struct Program::Impl {
+	struct CaptureTarget {
+		uint32_t index = NONE;
+		bool local = false;
+	};
+	struct Capture {
+		CaptureTarget value;
+		CaptureTarget error;
+	};
+
 	std::vector<Node> nodes;
 	std::vector<uint32_t> lists;
 	std::vector<Value> constants;
 	std::vector<PathRef> paths;
 	std::vector<std::string> locals;
+	std::vector<Capture> captures;
 	// Backing storage for constants and object keys; element addresses are
 	// stable, and views into it are handed out to records.
 	std::deque<std::string> strings;
@@ -1004,6 +1067,17 @@ struct Program::Impl {
 		return add(node, heightOf(value));
 	}
 
+	uint32_t capture(CaptureTarget value, CaptureTarget error,
+		uint32_t expression) {
+		captures.push_back({value, error});
+		Node node;
+		node.op = Op::AssignCapture;
+		node.a = static_cast<uint32_t>(captures.size() - 1);
+		node.b = expression;
+		node.type = nodes[expression].type;
+		return add(node, heightOf(expression));
+	}
+
 	uint32_t pathValue(uint32_t path_index) {
 		Node node;
 		node.op = Op::Path;
@@ -1103,7 +1177,8 @@ enum class Tok : uint8_t {
 	End, Newline, Semicolon,
 	Path, LocalPath, String, Integer, Float, Identifier, Call,
 	True, False, Null, If, Else, Abort,
-	LParen, RParen, LBrace, RBrace, Comma, Colon, Bang, Assign,
+	LParen, RParen, LBrace, RBrace, LBracket, RBracket,
+	Comma, Colon, Bang, Assign,
 	Eq, Ne, Lt, Le, Gt, Ge, And, Or, Coalesce,
 	Plus, Minus, Star, Slash, Pipe, PipeAssign,
 };
@@ -1445,7 +1520,8 @@ private:
 			case ',': one(Tok::Comma); return;
 			case ':': one(Tok::Colon); return;
 			case ';': one(Tok::Semicolon); return;
-			case '[': fail("array literals are not supported");
+			case '[': one(Tok::LBracket); return;
+			case ']': one(Tok::RBracket); return;
 			case '%': fail("metadata paths are not supported");
 			default:
 				fail(fmt::format("unexpected character '{}'", c));
@@ -1600,8 +1676,7 @@ private:
 					return assignment();
 				}
 				if (peek(1).type == Tok::Comma) {
-					fail(peek(1), "error-capturing assignment "
-						"(`.ok, err = ...`) is not supported");
+					return captureAssignment();
 				}
 				break;
 			case Tok::LocalPath:
@@ -1618,8 +1693,7 @@ private:
 					return assignment();
 				}
 				if (peek(1).type == Tok::Comma) {
-					fail(peek(1), "error-capturing assignment "
-						"(`local, err = ...`) is not supported");
+					return captureAssignment();
 				}
 				break;
 			default:
@@ -1668,16 +1742,20 @@ private:
 				fail(peek(), "only an object literal can be assigned to the "
 					"event root");
 			}
-			return rootObject();
+			const auto value = objectLiteral();
+			Node node;
+			node.op = Op::AssignRootValue;
+			node.b = value;
+			return _out.add(node, _out.heightOf(value));
 		}
-		if (target.segments.size() != 1) {
-			fail(target, "assigning to nested paths is not supported");
-		}
+
 		const auto value = expression();
 		const Node& produced = _out.nodes[value];
 		Node node;
 		node.a = _out.path(target.segments);
-		if (produced.op == Op::Del) {
+		if (produced.op == Op::Del &&
+			target.segments.size() == 1 &&
+			_out.paths[produced.a].segments.size() == 1) {
 			node.op = Op::Rename;
 			node.b = produced.a;
 			return _out.add(node, 0);
@@ -1686,6 +1764,39 @@ private:
 		node.b = value;
 		node.type = produced.type;
 		return _out.add(node, _out.heightOf(value));
+	}
+
+	uint32_t captureAssignment() {
+		const Token value_target = next();
+		expect(Tok::Comma, "','");
+		const Token error_target = next();
+		if (error_target.type != Tok::Path &&
+			error_target.type != Tok::Identifier) {
+			fail(error_target, "error target must be a field or local variable");
+		}
+		expect(Tok::Assign, "'='");
+		skipNewlines();
+		Program::Impl::CaptureTarget value;
+		if (value_target.type == Tok::Identifier) {
+			value.local = true;
+			value.index = _out.declareLocal(value_target.text);
+		} else {
+			if (value_target.segments.empty()) {
+				fail(value_target, "error-capturing assignment needs a target");
+			}
+			value.index = _out.path(value_target.segments);
+		}
+		Program::Impl::CaptureTarget error;
+		if (error_target.type == Tok::Identifier) {
+			error.local = true;
+			error.index = _out.declareLocal(error_target.text);
+		} else {
+			if (error_target.segments.empty()) {
+				fail(error_target, "error target needs a field");
+			}
+			error.index = _out.path(error_target.segments);
+		}
+		return _out.capture(value, error, expression());
 	}
 
 	uint32_t mergeAssignment() {
@@ -1705,6 +1816,83 @@ private:
 			? NONE : _out.path(target.segments);
 		node.b = value;
 		return _out.add(node, _out.heightOf(value));
+	}
+
+	uint32_t objectLiteral() {
+		const Token& open = next();
+		skipNewlines();
+		std::vector<std::pair<std::string, uint32_t>> entries;
+		if (peek().type != Tok::RBrace) {
+			for (;;) {
+				if (peek().type != Tok::String) {
+					fail(peek(), "expected a string object key");
+				}
+				std::string key = next().text;
+				if (key.empty()) {
+					fail(peek(), "object keys must not be empty");
+				}
+				expect(Tok::Colon, "':'");
+				const auto value = coalesce();
+				entries.emplace_back(std::move(key), value);
+				skipNewlines();
+				if (!accept(Tok::Comma)) {
+					break;
+				}
+				skipNewlines();
+				if (peek().type == Tok::RBrace) {
+					break;
+				}
+			}
+		}
+		expect(Tok::RBrace, "'}'");
+		if (entries.size() > std::numeric_limits<uint32_t>::max() / 2) {
+			fail(open, "object literal has too many fields");
+		}
+		Node node;
+		node.op = Op::ObjectLiteral;
+		node.first = static_cast<uint32_t>(_out.lists.size());
+		node.count = static_cast<uint32_t>(entries.size());
+		uint16_t height = 0;
+		for (auto& [key, value] : entries) {
+			_out.lists.push_back(_out.constant(
+				Value::ofBytes(_out.intern(std::move(key)))));
+			_out.lists.push_back(value);
+			height = std::max(height, _out.heightOf(value));
+		}
+		return _out.add(node, height);
+	}
+
+	uint32_t arrayLiteral() {
+		const Token& open = next();
+		skipNewlines();
+		std::vector<uint32_t> values;
+		if (peek().type != Tok::RBracket) {
+			for (;;) {
+				values.push_back(coalesce());
+				skipNewlines();
+				if (!accept(Tok::Comma)) {
+					break;
+				}
+				skipNewlines();
+				if (peek().type == Tok::RBracket) {
+					break;
+				}
+			}
+		}
+		expect(Tok::RBracket, "']'");
+		if (values.size() > std::numeric_limits<uint32_t>::max()) {
+			fail(open, "array literal has too many elements");
+		}
+		Node node;
+		node.op = Op::ArrayLiteral;
+		node.first = static_cast<uint32_t>(_out.lists.size());
+		node.count = static_cast<uint32_t>(values.size());
+		uint16_t height = 0;
+		for (const auto value : values) {
+			_out.lists.push_back(value);
+			height = std::max(height, _out.heightOf(value));
+		}
+		return _out.add(node, height);
 	}
 
 	uint32_t rootObject() {
@@ -1890,10 +2078,11 @@ private:
 			}
 			case Tok::LBrace:
 				if (atObject()) {
-					fail(token, "object literals are only supported when "
-						"assigned to the event root (`. = { ... }`)");
+					return objectLiteral();
 				}
 				return block();
+			case Tok::LBracket:
+				return arrayLiteral();
 			case Tok::Path:
 				if (token.segments.empty()) {
 					fail(token, "reading the whole event (`.`) is not supported");
@@ -1934,9 +2123,6 @@ private:
 			if (function->fn == Fn::Del) {
 				if (_out.read_only) {
 					fail(name, "conditions cannot modify the event");
-				}
-				if (target.segments.size() != 1) {
-					fail(target, "deleting nested paths is not supported");
 				}
 			}
 			next();
@@ -2241,6 +2427,83 @@ private:
 	Arena& _arena;
 	std::vector<Value> _locals;
 
+	Outcome assignTarget(const Program::Impl::CaptureTarget& target,
+		const Value& value) {
+		if (target.local) {
+			_locals[target.index] = value;
+			return Outcome::Ok;
+		}
+		return store(_program.paths[target.index], value);
+	}
+
+	Outcome buildLiteral(const Node& node, bool map, Value& out) {
+		std::string encoded;
+		auto writeContainerHeader = [&](size_t count, bool is_map) {
+			if (count <= 15) {
+				encoded.push_back(static_cast<char>(
+					(is_map ? 0x80 : 0x90) | count));
+			} else if (count <= std::numeric_limits<uint16_t>::max()) {
+				encoded.push_back(static_cast<char>(is_map ? 0xde : 0xdc));
+				appendBigEndian(encoded, count, 2);
+			} else if (count <= std::numeric_limits<uint32_t>::max()) {
+				encoded.push_back(static_cast<char>(is_map ? 0xdf : 0xdd));
+				appendBigEndian(encoded, count, 4);
+			} else {
+				return false;
+			}
+			return true;
+		};
+		if (!writeContainerHeader(node.count, map)) {
+			return fail("literal has too many elements");
+		}
+		if (map) {
+			for (uint32_t i = 0; i < node.count; ++i) {
+				const auto& key = _program.constants[
+					_program.lists[node.first + i * 2]];
+				appendMsgPackString(key.bytes, encoded);
+				Value value;
+				VRL_TRY(eval(_program.lists[node.first + i * 2 + 1],
+					value));
+				appendValueMsgPack(value, encoded);
+			}
+		} else {
+			for (uint32_t i = 0; i < node.count; ++i) {
+				Value value;
+				VRL_TRY(eval(_program.lists[node.first + i], value));
+				appendValueMsgPack(value, encoded);
+			}
+		}
+		out.kind = Kind::Opaque;
+		out.opaque = map ? MsgPackType::Map : MsgPackType::Array;
+		out.bytes = _arena.store(encoded);
+		return Outcome::Ok;
+	}
+
+	Outcome assignRootValue(const Value& value, Value& out) {
+		if (value.kind != Kind::Opaque ||
+			value.opaque != MsgPackType::Map) {
+			return fail("root assignment requires an object");
+		}
+		StackLogFrame replacement;
+		size_t total = 0;
+		const bool valid = MsgPackWalker::forEachMap(value.bytes,
+			[&](const MsgPackElement& element) {
+				++total;
+				if (replacement.count < MAX_FIELDS_PER_LOG) {
+					replacement.elements[replacement.count++] = element;
+				}
+			});
+		if (!valid) {
+			return fail("root assignment requires a valid object");
+		}
+		if (total > MAX_FIELDS_PER_LOG) {
+			return fail("the event already holds the maximum number of fields");
+		}
+		_frame = replacement;
+		out.setNull();
+		return Outcome::Ok;
+	}
+
 	__attribute__((noinline))
 	Outcome evalGeneral(const Node& node, Value& out) {
 		switch (node.op) {
@@ -2288,6 +2551,10 @@ private:
 			}
 			case Op::Call:
 				return call(node, out);
+			case Op::ObjectLiteral:
+				return buildLiteral(node, true, out);
+			case Op::ArrayLiteral:
+				return buildLiteral(node, false, out);
 			case Op::Del:
 				remove(_program.paths[node.a], out);
 				return Outcome::Ok;
@@ -2298,6 +2565,26 @@ private:
 				VRL_TRY(eval(node.b, out));
 				_locals[node.a] = out;
 				return Outcome::Ok;
+			case Op::AssignCapture: {
+				const auto& capture = _program.captures[node.a];
+				Value result;
+				const Outcome result_outcome = eval(node.b, result);
+				Value error;
+				if (result_outcome == Outcome::Ok) {
+					error.setNull();
+				} else if (result_outcome == Outcome::Error) {
+					error = Value::ofBytes(_arena.store(
+						_program.error ? std::string_view(_program.error) :
+							std::string_view("runtime error")));
+					result.setNull();
+				} else {
+					return result_outcome;
+				}
+				VRL_TRY(assignTarget(capture.value, result));
+				VRL_TRY(assignTarget(capture.error, error));
+				out.setNull();
+				return Outcome::Ok;
+			}
 			case Op::MergeAssign: {
 				Value right;
 				VRL_TRY(eval(node.b, right));
@@ -2320,6 +2607,11 @@ private:
 					_program.paths[node.b], out);
 			case Op::AssignRoot:
 				return assignRoot(node, out);
+			case Op::AssignRootValue: {
+				Value value;
+				VRL_TRY(eval(node.b, value));
+				return assignRootValue(value, out);
+			}
 			case Op::If: {
 				Value predicate;
 				VRL_TRY(eval(node.a, predicate));
@@ -2712,9 +3004,87 @@ private:
 	// register use do not burden the two recursive evaluation functions.
 	__attribute__((noinline))
 	Outcome store(const PathRef& path, const Value& value) {
+		if (path.segments.size() > 1) {
+			return storeNested(path, value);
+		}
 		const MsgPackElement element =
 			toElement(path.key, value);
 		if (MsgPackElement* existing = find(path)) {
+			*existing = element;
+			return Outcome::Ok;
+		}
+
+		if (_frame.count >= MAX_FIELDS_PER_LOG) {
+			return fail("the event already holds the maximum number of fields");
+		}
+		_frame.elements[_frame.count++] = element;
+		return Outcome::Ok;
+	}
+
+	Outcome storeNested(const PathRef& path, const Value& value) {
+		MsgPackElement* existing = find(path);
+		nlohmann::json container = path.segments[1].is_index
+			? nlohmann::json::array() : nlohmann::json::object();
+		if (existing) {
+			Value current = fromElement(*existing);
+			if (!valueToJson(current, container)) {
+				return fail("nested assignment target is not a JSON value");
+			}
+		}
+		nlohmann::json replacement;
+		if (!valueToJson(value, replacement)) {
+			return fail("nested assignment value is not a JSON value");
+		}
+		nlohmann::json* current = &container;
+		for (size_t i = 1; i + 1 < path.segments.size(); ++i) {
+			const auto& segment = path.segments[i];
+			const auto& next = path.segments[i + 1];
+			if (segment.is_index) {
+				if (!current->is_array() ||
+					segment.position > 1'000'000) {
+					return fail("nested assignment requires an array");
+				}
+				if (current->size() <= segment.position) {
+					while (current->size() <= segment.position) {
+						current->push_back(nullptr);
+					}
+				}
+				current = &(*current)[segment.position];
+			} else {
+				if (!current->is_object()) {
+					*current = nlohmann::json::object();
+				}
+				current = &(*current)[segment.name];
+			}
+			if (next.is_index && !current->is_array()) {
+				*current = nlohmann::json::array();
+			} else if (!next.is_index && !current->is_object()) {
+				*current = nlohmann::json::object();
+			}
+		}
+		const auto& target = path.segments.back();
+		if (target.is_index) {
+			if (!current->is_array() || target.position > 1'000'000) {
+				return fail("nested assignment requires an array");
+			}
+			if (current->size() <= target.position) {
+				while (current->size() <= target.position) {
+					current->push_back(nullptr);
+				}
+			}
+			(*current)[target.position] = std::move(replacement);
+		} else {
+			if (!current->is_object()) {
+				*current = nlohmann::json::object();
+			}
+			(*current)[target.name] = std::move(replacement);
+		}
+		Value encoded;
+		if (jsonValue(container, encoded) != Outcome::Ok) {
+			return Outcome::Error;
+		}
+		const MsgPackElement element = toElement(path.key, encoded);
+		if (existing) {
 			*existing = element;
 			return Outcome::Ok;
 		}
@@ -2753,6 +3123,10 @@ private:
 	}
 
 	void remove(const PathRef& path, Value& out) {
+		if (path.segments.size() > 1) {
+			removeNested(path, out);
+			return;
+		}
 		MsgPackElement* existing = find(path);
 		if (!existing) {
 			out = Value();
@@ -2760,6 +3134,74 @@ private:
 		}
 		out = fromElement(*existing);
 		erase(static_cast<size_t>(existing - _frame.elements.data()));
+	}
+
+	void removeNested(const PathRef& path, Value& out) {
+		MsgPackElement* existing = find(path);
+		if (!existing) {
+			out = Value();
+			return;
+		}
+		Value current = fromElement(*existing);
+		nlohmann::json container;
+		if (!valueToJson(current, container)) {
+			out = Value();
+			return;
+		}
+		nlohmann::json* parent = &container;
+		for (size_t i = 1; i + 1 < path.segments.size(); ++i) {
+			const auto& segment = path.segments[i];
+			if (segment.is_index) {
+				if (!parent->is_array() ||
+					segment.position >= parent->size()) {
+					out = Value();
+					return;
+				}
+				parent = &(*parent)[segment.position];
+			} else {
+				if (!parent->is_object()) {
+					out = Value();
+					return;
+				}
+				auto child = parent->find(segment.name);
+				if (child == parent->end()) {
+					out = Value();
+					return;
+				}
+				parent = &*child;
+			}
+		}
+		const auto& target = path.segments.back();
+		nlohmann::json removed;
+		if (target.is_index) {
+			if (!parent->is_array() || target.position >= parent->size()) {
+				out = Value();
+				return;
+			}
+			removed = (*parent)[target.position];
+			parent->erase(parent->begin() + target.position);
+		} else {
+			if (!parent->is_object()) {
+				out = Value();
+				return;
+			}
+			auto child = parent->find(target.name);
+			if (child == parent->end()) {
+				out = Value();
+				return;
+			}
+			removed = *child;
+			parent->erase(child);
+		}
+		if (jsonValue(removed, out) != Outcome::Ok) {
+			out = Value();
+			return;
+		}
+		Value encoded;
+		if (jsonValue(container, encoded) != Outcome::Ok) {
+			return;
+		}
+		*existing = toElement(path.key, encoded);
 	}
 
 	// `.to = del(.from)`: retitles the field where it stands, so the record
@@ -3328,6 +3770,379 @@ private:
 		return Outcome::Ok;
 	}
 
+	bool valueToJson(const Value& value, nlohmann::json& out) {
+		switch (value.kind) {
+			case Kind::Null:
+				out = nullptr;
+				return true;
+			case Kind::Boolean:
+				out = value.boolean;
+				return true;
+			case Kind::Integer:
+				out = value.integer;
+				return true;
+			case Kind::Float:
+				out = value.real;
+				return true;
+			case Kind::Bytes:
+				out = std::string(value.bytes);
+				return true;
+			case Kind::Opaque: {
+				const auto* begin = reinterpret_cast<const uint8_t*>(
+					value.bytes.data());
+				out = nlohmann::json::from_msgpack(
+					begin, begin + value.bytes.size(), true, false);
+				return !out.is_discarded();
+			}
+		}
+		return false;
+	}
+
+	static void deepMergeJson(nlohmann::json& target,
+		const nlohmann::json& source) {
+		for (const auto& [key, value] : source.items()) {
+			auto existing = target.find(key);
+			if (existing != target.end() && existing->is_object() &&
+				value.is_object()) {
+				deepMergeJson(*existing, value);
+			} else {
+				target[key] = value;
+			}
+		}
+	}
+
+	Outcome encodeJsonValue(const Value& value, Value& out) {
+		nlohmann::json json;
+		if (!valueToJson(value, json)) {
+			return fail("encode_json: unsupported value");
+		}
+		const std::string text = json.dump();
+		out = Value::ofBytes(_arena.store(text));
+		return Outcome::Ok;
+	}
+
+	Outcome mergeFunction(const Value& target, const Value& source,
+		const Value& deep, Value& out) {
+		if (target.kind != Kind::Opaque ||
+			target.opaque != MsgPackType::Map ||
+			source.kind != Kind::Opaque ||
+			source.opaque != MsgPackType::Map ||
+			(deep.kind != Kind::Null && deep.kind != Kind::Boolean)) {
+			return fail("merge: expected two objects and optional boolean deep");
+		}
+		if (deep.kind == Kind::Boolean && !deep.boolean) {
+			return mergeValues(target, source, out);
+		}
+		nlohmann::json to;
+		nlohmann::json from;
+		if (!valueToJson(target, to) || !valueToJson(source, from) ||
+			!to.is_object() || !from.is_object()) {
+			return fail("merge: expected two objects");
+		}
+		deepMergeJson(to, from);
+		return jsonValue(to, out);
+	}
+
+	Outcome replaceString(const Value& value, const Value& pattern,
+		const Value& replacement, const Value& count, Value& out) {
+		if (value.kind != Kind::Bytes || pattern.kind != Kind::Bytes ||
+			replacement.kind != Kind::Bytes ||
+			(count.kind != Kind::Null && count.kind != Kind::Integer)) {
+			return fail("replace: expected strings and optional integer count");
+		}
+		int64_t remaining = count.kind == Kind::Null
+			? -1 : count.integer;
+		if (remaining == 0 || pattern.bytes.empty()) {
+			out = value;
+			return Outcome::Ok;
+		}
+		std::string result;
+		size_t cursor = 0;
+		size_t matches = 0;
+		while (cursor <= value.bytes.size()) {
+			const size_t position = value.bytes.find(pattern.bytes, cursor);
+			if (position == std::string_view::npos ||
+				(remaining > 0 && matches >= static_cast<size_t>(remaining))) {
+				result.append(value.bytes.data() + cursor,
+					value.bytes.size() - cursor);
+				break;
+			}
+			result.append(value.bytes.data() + cursor, position - cursor);
+			result.append(replacement.bytes.data(), replacement.bytes.size());
+			cursor = position + pattern.bytes.size();
+			++matches;
+		}
+		out = Value::ofBytes(_arena.store(result));
+		return Outcome::Ok;
+	}
+
+	Outcome splitString(const Value& value, const Value& pattern,
+		const Value& limit, Value& out) {
+		if (value.kind != Kind::Bytes || pattern.kind != Kind::Bytes ||
+			(limit.kind != Kind::Null && limit.kind != Kind::Integer)) {
+			return fail("split: expected strings and optional integer limit");
+		}
+		const int64_t requested = limit.kind == Kind::Null
+			? std::numeric_limits<int64_t>::max() : limit.integer;
+		if (requested <= 0) {
+			nlohmann::json empty = nlohmann::json::array();
+			return jsonValue(empty, out);
+		}
+		if (pattern.bytes.empty()) {
+			return fail("split: pattern must not be empty");
+		}
+		nlohmann::json pieces = nlohmann::json::array();
+		size_t cursor = 0;
+		int64_t remaining = requested;
+		while (remaining > 1) {
+			const size_t position = value.bytes.find(pattern.bytes, cursor);
+			if (position == std::string_view::npos) {
+				break;
+			}
+			pieces.push_back(std::string(
+				value.bytes.substr(cursor, position - cursor)));
+			cursor = position + pattern.bytes.size();
+			--remaining;
+		}
+		pieces.push_back(std::string(value.bytes.substr(cursor)));
+		return jsonValue(pieces, out);
+	}
+
+	Outcome joinArray(const Value& value, const Value& separator,
+		Value& out) {
+		if (value.kind != Kind::Opaque ||
+			value.opaque != MsgPackType::Array ||
+			(separator.kind != Kind::Null && separator.kind != Kind::Bytes)) {
+			return fail("join: expected an array and optional string separator");
+		}
+		const std::string_view delim = separator.kind == Kind::Null
+			? std::string_view() : separator.bytes;
+		std::string result;
+		bool first = true;
+		bool valid = MsgPackWalker::forEachArray(value.bytes,
+			[&](const MsgPackElement& element) {
+				if (element.type != MsgPackType::String) {
+					valid = false;
+					return;
+				}
+				if (!first) {
+					result.append(delim.data(), delim.size());
+				}
+				first = false;
+				result.append(element.val.data(), element.val.size());
+			});
+		if (!valid) {
+			return fail("join: all array items must be strings");
+		}
+		out = Value::ofBytes(_arena.store(result));
+		return Outcome::Ok;
+	}
+
+	Outcome collectionJson(const Value& value, Fn function, Value& out) {
+		if (value.kind != Kind::Opaque ||
+			(function == Fn::Keys || function == Fn::Values) &&
+				value.opaque != MsgPackType::Map) {
+			return fail("collection function requires an object");
+		}
+		nlohmann::json result = nlohmann::json::array();
+		bool valid = MsgPackWalker::forEachMap(value.bytes,
+			[&](const MsgPackElement& element) {
+				if (function == Fn::Keys) {
+					result.push_back(std::string(element.key));
+				} else {
+					nlohmann::json child;
+					if (!valueToJson(fromElement(element), child)) {
+						valid = false;
+						return;
+					}
+					result.push_back(std::move(child));
+				}
+			});
+		if (!valid) {
+			return fail("collection function received an invalid object");
+		}
+		return jsonValue(result, out);
+	}
+
+	Outcome appendArray(const Value& value, const Value& items,
+		bool append_items, Value& out) {
+		if (value.kind != Kind::Opaque ||
+			value.opaque != MsgPackType::Array ||
+			(append_items && (items.kind != Kind::Opaque ||
+				items.opaque != MsgPackType::Array))) {
+			return fail("array operation requires arrays");
+		}
+		nlohmann::json result;
+		if (!valueToJson(value, result) || !result.is_array()) {
+			return fail("array operation received an invalid array");
+		}
+		if (append_items) {
+			nlohmann::json additions;
+			if (!valueToJson(items, additions) || !additions.is_array()) {
+				return fail("append requires an array of items");
+			}
+			for (auto& item : additions) {
+				result.push_back(std::move(item));
+			}
+		} else {
+			nlohmann::json item;
+			if (!valueToJson(items, item)) {
+				return fail("push received an invalid value");
+			}
+			result.push_back(std::move(item));
+		}
+		return jsonValue(result, out);
+	}
+
+	static bool compactEmpty(const nlohmann::json& value,
+		bool nulls, bool strings, bool objects, bool arrays,
+		bool nullish) {
+		if (nullish && value.is_string()) {
+			const auto text = value.get_ref<const std::string&>();
+			if (text == "-" || text.empty() ||
+				std::all_of(text.begin(), text.end(), [](char c) {
+					return std::isspace(static_cast<unsigned char>(c));
+				})) {
+				return true;
+			}
+		}
+		return (nulls && value.is_null()) ||
+			(strings && value.is_string() &&
+				value.get_ref<const std::string&>().empty()) ||
+			(objects && value.is_object() && value.empty()) ||
+			(arrays && value.is_array() && value.empty());
+	}
+
+	static void compactJson(nlohmann::json& value, bool recursive,
+		bool nulls, bool strings, bool objects, bool arrays,
+		bool nullish) {
+		if (value.is_object()) {
+			for (auto it = value.begin(); it != value.end();) {
+				if (recursive) {
+					compactJson(*it, recursive, nulls, strings, objects,
+						arrays, nullish);
+				}
+				if (compactEmpty(*it, nulls, strings, objects, arrays,
+					nullish)) {
+					it = value.erase(it);
+				} else {
+					++it;
+				}
+			}
+		} else if (value.is_array()) {
+			nlohmann::json result = nlohmann::json::array();
+			for (auto& item : value) {
+				if (recursive) {
+					compactJson(item, recursive, nulls, strings, objects,
+						arrays, nullish);
+				}
+				if (!compactEmpty(item, nulls, strings, objects, arrays,
+					nullish)) {
+					result.push_back(std::move(item));
+				}
+			}
+			value = std::move(result);
+		}
+	}
+
+	static void flattenArrayJson(const nlohmann::json& value,
+		nlohmann::json& output) {
+		for (const auto& item : value) {
+			if (item.is_array()) {
+				flattenArrayJson(item, output);
+			} else {
+				output.push_back(item);
+			}
+		}
+	}
+
+	static void flattenObjectJson(const nlohmann::json& value,
+		std::string_view prefix, std::string_view separator,
+		const std::vector<std::string>& except, nlohmann::json& output) {
+		for (const auto& [key, item] : value.items()) {
+			const bool excluded = std::find(except.begin(), except.end(),
+				key) != except.end();
+			const std::string full = prefix.empty()
+				? key : std::string(prefix) + std::string(separator) + key;
+			if (item.is_object() && !excluded) {
+				flattenObjectJson(item, full, separator, except, output);
+			} else {
+				output[full] = item;
+			}
+		}
+	}
+
+	Outcome compactValue(const Value& value, const std::array<Value, 6>& options,
+		Value& out) {
+		nlohmann::json result;
+		if (!valueToJson(value, result) ||
+			(!result.is_object() && !result.is_array())) {
+			return fail("compact: expected an object or array");
+		}
+		const bool recursive = options[0].kind == Kind::Null
+			? true : options[0].boolean;
+		const bool nulls = options[1].kind == Kind::Null
+			? true : options[1].boolean;
+		const bool strings = options[2].kind == Kind::Null
+			? true : options[2].boolean;
+		const bool objects = options[3].kind == Kind::Null
+			? true : options[3].boolean;
+		const bool arrays = options[4].kind == Kind::Null
+			? true : options[4].boolean;
+		const bool nullish = options[5].kind == Kind::Null
+			? false : options[5].boolean;
+		for (const auto& option : options) {
+			if (option.kind != Kind::Null &&
+				option.kind != Kind::Boolean) {
+				return fail("compact: options must be booleans");
+			}
+		}
+		compactJson(result, recursive, nulls, strings, objects, arrays,
+			nullish);
+		return jsonValue(result, out);
+	}
+
+	Outcome flattenValue(const Value& value, const Value& separator,
+		const Value& except, Value& out) {
+		nlohmann::json input;
+		if (!valueToJson(value, input) ||
+			(!input.is_object() && !input.is_array())) {
+			return fail("flatten: expected an object or array");
+		}
+		if (separator.kind != Kind::Null && separator.kind != Kind::Bytes) {
+			return fail("flatten: separator must be a string");
+		}
+		const std::string_view delimiter = separator.kind == Kind::Null
+			? std::string_view(".") : separator.bytes;
+		std::vector<std::string> excluded;
+		if (except.kind != Kind::Null) {
+			if (except.kind != Kind::Opaque ||
+				except.opaque != MsgPackType::Array) {
+				return fail("flatten: except must be an array");
+			}
+			bool item_types_valid = true;
+			const bool valid = MsgPackWalker::forEachArray(except.bytes,
+				[&](const MsgPackElement& item) {
+					if (item.type != MsgPackType::String) {
+						item_types_valid = false;
+						return;
+					}
+					excluded.emplace_back(item.val);
+				});
+			if (!valid || !item_types_valid) {
+				return fail("flatten: except must contain strings");
+			}
+		}
+		nlohmann::json result = input.is_array()
+			? nlohmann::json::array() : nlohmann::json::object();
+		if (input.is_array()) {
+			flattenArrayJson(input, result);
+		} else {
+			flattenObjectJson(input, {}, delimiter, excluded, result);
+		}
+		return jsonValue(result, out);
+	}
+
 	__attribute__((noinline))
 	Outcome call(const Node& node, Value& out) {
 		Value arguments[MAX_FUNCTION_ARGS];
@@ -3546,6 +4361,39 @@ private:
 						"parse_key_value: {}", error.what()));
 				}
 			}
+			case Fn::EncodeJson:
+				return encodeJsonValue(value, out);
+			case Fn::MergeFunction:
+				return mergeFunction(value, arguments[1],
+					node.count > 2 ? arguments[2] : Value(), out);
+			case Fn::Replace:
+				return replaceString(value, arguments[1], arguments[2],
+					node.count > 3 ? arguments[3] : Value(), out);
+			case Fn::Split:
+				return splitString(value, arguments[1],
+					node.count > 2 ? arguments[2] : Value(), out);
+			case Fn::Join:
+				return joinArray(value,
+					node.count > 1 ? arguments[1] : Value(), out);
+			case Fn::Keys:
+			case Fn::Values:
+				return collectionJson(value, node.fn, out);
+			case Fn::Push:
+				return appendArray(value, arguments[1], false, out);
+			case Fn::Append:
+				return appendArray(value, arguments[1], true, out);
+			case Fn::Compact: {
+				std::array<Value, 6> options;
+				for (size_t i = 0; i < options.size(); ++i) {
+					options[i] = node.count > i + 1
+						? arguments[i + 1] : Value();
+				}
+				return compactValue(value, options, out);
+			}
+			case Fn::Flatten:
+				return flattenValue(value,
+					node.count > 1 ? arguments[1] : Value(),
+					node.count > 2 ? arguments[2] : Value(), out);
 			default:
 				return fail("invalid function");
 		}
