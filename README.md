@@ -118,6 +118,27 @@ During the sustained phase, plain Forward, TLS Forward, plain OTLP, and TLS
 OTLP traffic generators run concurrently. This keeps all listener paths
 active while backpressure and ClickHouse delivery are exercised.
 
+### Transforms end-to-end test
+
+The deterministic transforms test requires a running ClickHouse server,
+`clickhouse-client`, the collector, and the OTLP traffic generator. It drops
+uniquely named ClickHouse tables before the run, verifies that the collector
+creates all configured sink tables, sends finite trace/log/metric phases, and
+checks exact row counts before dropping the tables again:
+
+```sh
+cmake --build build --target rapid_ingestor
+cmake --build otel_traffic_gen --target otel_traffic_gen
+python3 tests/transforms_system_test.py
+```
+
+Use `--batches N` to change the number of records sent in each phase,
+`--verbose` to print generator output, or `--keep-tables` to retain the
+uniquely named tables for inspection. The test fixture is
+[config/examples/11-transforms-test.json](config/examples/11-transforms-test.json);
+the production-style example remains
+[config/examples/11-transforms.json](config/examples/11-transforms.json).
+
 To exercise ClickHouse connection loss and recovery, use the opt-in
 reconnection case. The test first runs the configured generator phase to
 completion, waits three seconds, and records the row counts. It then stops and
