@@ -509,6 +509,8 @@ def main() -> None:
                     ("logs", "FATAL"),
                     ("traces", "OK"),
                     ("traces", "ERROR"),
+                    # The generator emits environment=test; the fixture's
+                    # declarative metric filter accepts that test resource.
                     ("metrics", None),
                 )
                 for signal, severity in phases:
@@ -538,9 +540,8 @@ def main() -> None:
                     # ERROR traces are excluded from sampling and OK traces
                     # hash to a non-selected bucket at rate 10.
                     "traces": args.batches,
-                    # The generator's metrics resource uses environment=test,
-                    # which production_metrics intentionally rejects.
-                    "metrics": 0,
+                    # One metric record is emitted per generator batch.
+                    "metrics": args.batches,
                 }
                 print(f"expected rows: {expected}", flush=True)
                 counts = wait_for_expected_counts(

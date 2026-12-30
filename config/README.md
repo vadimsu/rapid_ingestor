@@ -289,14 +289,15 @@ compiled once per shard when the pipeline starts, and compile errors are
 reported by `validate-config` with the component path and source position:
 
 ```text
-configuration invalid: transforms.shape: source: VRL error at line 2, column 9: function 'parse_json' is not supported
+configuration invalid: transforms.shape: source: VRL error at line 2, column 9: function 'parse_regex' is not supported
 ```
 
 Transforms run synchronously on the shard that received the record and do not
 copy field values. A value read from a record stays a view into the receive
 buffer; only values a program creates (a converted number, a concatenated
-string) are written to a per-transform scratch buffer that is reused for
-every record.
+string, or a parsed map/array) are written to a per-transform scratch buffer
+that is reused for every record. The parsing functions may also use temporary
+decoder storage while constructing their result.
 
 ### Conditions
 
@@ -499,12 +500,15 @@ Syntax:
 | Construct | Example |
 |---|---|
 | Field path | `.status`, `."service.name"`, `.kubernetes.namespace` |
+| Array index path | `.scopeMetrics[0].metrics[0]` |
 | Literals | `"text"`, `s'raw text'`, `42`, `-1.5`, `true`, `false`, `null` |
 | Comparison | `==` `!=` `<` `<=` `>` `>=` |
 | Logic | `&&` `\|\|` `!` |
+| Object merge | `left \| right`, `left \|= right` |
 | Arithmetic | `+` `-` `*` `/` (`+` also concatenates strings) |
 | Error coalescing | `to_int(.n) ?? 0` |
 | Assignment | `.field = expression` |
+| Local variable | `parsed = parse_json!(.payload)` |
 | Root assignment | `. = { "key": expression, ... }` |
 | Conditional | `if a { ... } else if b { ... } else { ... }` |
 | Abort | `abort` |
@@ -529,6 +533,8 @@ Functions:
 | `downcase(v)`, `upcase(v)` | Case conversion (ASCII). |
 | `contains(v, s)`, `starts_with(v, s)`, `ends_with(v, s)` | Substring tests. Each takes an optional `case_sensitive: false` (ASCII). |
 | `length(v)`, `strlen(v)` | String length in bytes, and in UTF-8 characters. |
+| `parse_json(v)` | Parses a JSON string into a scalar, map, or array. |
+| `parse_key_value(v, key_value_delimiter, field_delimiter, whitespace, accept_standalone_key)` | Parses logfmt-style key-value text into a map. Values remain strings; duplicate values become arrays. Defaults are `"="`, `" "`, `"lenient"`, and `true`. |
 
 A function may be written with `!` (`to_int!(.n)`), as VRL requires for a
 call that can fail.
@@ -544,15 +550,19 @@ Differences from Vector:
   Here it compiles, and a runtime error ends the program exactly as a failing
   `!` call would. Every program Vector accepts within this subset behaves the
   same; some programs Vector rejects are accepted.
-- Records are flat. Only top-level fields can be assigned or deleted. A
-  nested path such as `.kubernetes.namespace` can be read when the field is a
-  map, in the encodings the sink's nested-map rendering also understands.
+- Records are flat. Only top-level fields can be assigned or deleted. Local
+  variables can hold intermediate scalar, map, and array values without
+  adding fields to the record. A nested path such as
+  `.kubernetes.namespace` can be read when the field is a map, and parsed
+  maps/arrays support numeric indexes.
 - A record holds at most 32 fields; adding a 33rd is a runtime error.
-- Not supported, and rejected at configuration time: local variables, arrays
-  and index paths, object literals other than `. = { ... }`, object merge
-  (`|`, `|=`), regular expression and timestamp literals, string templates,
-  closures, `return`, error-capturing assignment (`.a, err = ...`), metadata
-  paths (`%`), and functions not listed above.
+- Not supported, and rejected at configuration time: array literals, object
+  literals other than `. = { ... }`, regular expression and timestamp
+  literals, string templates, closures, `return`, error-capturing assignment
+  (`.a, err = ...`), metadata paths (`%`), and functions not listed above.
+- Object merge is shallow: both operands must be maps, and keys from the
+  right-hand map replace keys with the same name on the left. `|=` updates
+  the event root or a top-level map field in place.
 - `remap`: dropped records are not annotated with `metadata.dropped`; the
   `file` and `timezone` options are not supported.
 - `sample`: `ratio_field`, `rate_field`, and `group_by` are not supported.

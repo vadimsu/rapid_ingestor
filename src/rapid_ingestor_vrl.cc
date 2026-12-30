@@ -304,6 +304,288 @@ bool parseBoolean(std::string_view text, bool& out) noexcept {
 	return false;
 }
 
+void appendBigEndian(std::string& out, uint64_t value, size_t bytes) {
+	for (size_t i = bytes; i > 0; --i) {
+		out.push_back(static_cast<char>(value >> ((i - 1) * 8)));
+	}
+}
+
+void appendMsgPackString(std::string_view value, std::string& out) {
+	if (value.size() <= 31) {
+		out.push_back(static_cast<char>(0xa0 | value.size()));
+	} else if (value.size() <= std::numeric_limits<uint8_t>::max()) {
+		out.push_back(static_cast<char>(0xd9));
+		out.push_back(static_cast<char>(value.size()));
+	} else if (value.size() <= std::numeric_limits<uint16_t>::max()) {
+		out.push_back(static_cast<char>(0xda));
+		appendBigEndian(out, value.size(), 2);
+	} else if (value.size() <= std::numeric_limits<uint32_t>::max()) {
+		out.push_back(static_cast<char>(0xdb));
+		appendBigEndian(out, value.size(), 4);
+	} else {
+		throw std::invalid_argument("string is too large for MessagePack");
+	}
+	out.append(value.data(), value.size());
+}
+
+void appendJsonMsgPack(const nlohmann::json& value, std::string& out,
+	size_t depth = 0) {
+	if (depth > 64) {
+		throw std::invalid_argument("JSON is nested too deeply");
+	}
+	if (value.is_null()) {
+		out.push_back(static_cast<char>(0xc0));
+		return;
+	}
+	if (value.is_boolean()) {
+		out.push_back(static_cast<char>(value.get<bool>() ? 0xc3 : 0xc2));
+		return;
+	}
+	if (value.is_string()) {
+		appendMsgPackString(value.get_ref<const std::string&>(), out);
+		return;
+	}
+	if (value.is_number_unsigned()) {
+		const auto number = value.get<uint64_t>();
+		if (number > static_cast<uint64_t>(
+				std::numeric_limits<int64_t>::max())) {
+			throw std::invalid_argument("JSON integer is out of range");
+		}
+		out.push_back(static_cast<char>(0xd3));
+		appendBigEndian(out, number, 8);
+		return;
+	}
+	if (value.is_number_integer()) {
+		out.push_back(static_cast<char>(0xd3));
+		appendBigEndian(out, static_cast<uint64_t>(value.get<int64_t>()), 8);
+		return;
+	}
+	if (value.is_number_float()) {
+		out.push_back(static_cast<char>(0xcb));
+		uint64_t bits = 0;
+		const double number = value.get<double>();
+		std::memcpy(&bits, &number, sizeof(bits));
+		appendBigEndian(out, bits, 8);
+		return;
+	}
+	if (value.is_array()) {
+		if (value.size() <= 15) {
+			out.push_back(static_cast<char>(0x90 | value.size()));
+		} else if (value.size() <= std::numeric_limits<uint16_t>::max()) {
+			out.push_back(static_cast<char>(0xdc));
+			appendBigEndian(out, value.size(), 2);
+		} else if (value.size() <= std::numeric_limits<uint32_t>::max()) {
+			out.push_back(static_cast<char>(0xdd));
+			appendBigEndian(out, value.size(), 4);
+		} else {
+			throw std::invalid_argument("array is too large for MessagePack");
+		}
+		for (const auto& item : value) {
+			appendJsonMsgPack(item, out, depth + 1);
+		}
+		return;
+	}
+	if (value.is_object()) {
+		if (value.size() <= 15) {
+			out.push_back(static_cast<char>(0x80 | value.size()));
+		} else if (value.size() <= std::numeric_limits<uint16_t>::max()) {
+			out.push_back(static_cast<char>(0xde));
+			appendBigEndian(out, value.size(), 2);
+		} else if (value.size() <= std::numeric_limits<uint32_t>::max()) {
+			out.push_back(static_cast<char>(0xdf));
+			appendBigEndian(out, value.size(), 4);
+		} else {
+			throw std::invalid_argument("object is too large for MessagePack");
+		}
+		for (const auto& [key, item] : value.items()) {
+			appendMsgPackString(key, out);
+			appendJsonMsgPack(item, out, depth + 1);
+		}
+		return;
+	}
+	throw std::invalid_argument("unsupported JSON value");
+}
+
+size_t skipSpaces(std::string_view input, size_t pos) {
+	while (pos < input.size() &&
+		(input[pos] == ' ' || input[pos] == '\t')) {
+		++pos;
+	}
+	return pos;
+}
+
+std::string trimSpaces(std::string_view value) {
+	size_t first = 0;
+	size_t last = value.size();
+	while (first < last &&
+		(value[first] == ' ' || value[first] == '\t')) {
+		++first;
+	}
+	while (last > first &&
+		(value[last - 1] == ' ' || value[last - 1] == '\t')) {
+		--last;
+	}
+	return std::string(value.substr(first, last - first));
+}
+
+std::string parseQuotedKeyValue(std::string_view input, size_t& pos) {
+	const char quote = input[pos++];
+	std::string result;
+	while (pos < input.size()) {
+		const char value = input[pos++];
+		if (value == quote) {
+			return result;
+		}
+		if (value != '\\') {
+			result.push_back(value);
+			continue;
+		}
+		if (pos == input.size()) {
+			result.push_back('\\');
+			break;
+		}
+		const char escaped = input[pos++];
+		switch (escaped) {
+			case 'n': result.push_back('\n'); break;
+			case '\\': result.push_back('\\'); break;
+			case '"': result.push_back('"'); break;
+			case '\'': result.push_back('\''); break;
+			default:
+				result.push_back('\\');
+				result.push_back(escaped);
+				break;
+		}
+	}
+	throw std::invalid_argument("unterminated quoted key-value field");
+}
+
+nlohmann::json parseKeyValueText(std::string_view input,
+	std::string_view key_value_delimiter, std::string_view field_delimiter,
+	std::string_view whitespace, bool accept_standalone_key) {
+	if (input.empty()) {
+		throw std::invalid_argument("key-value input must not be empty");
+	}
+	if (key_value_delimiter.empty() || field_delimiter.empty()) {
+		throw std::invalid_argument("key-value delimiters must not be empty");
+	}
+	if (whitespace != "lenient" && whitespace != "strict") {
+		throw std::invalid_argument(
+			"whitespace must be either 'lenient' or 'strict'");
+	}
+	const bool lenient = whitespace == "lenient";
+	nlohmann::json result = nlohmann::json::object();
+	size_t pos = 0;
+	bool parsed_any = false;
+	while (true) {
+		pos = skipSpaces(input, pos);
+		if (pos == input.size()) {
+			if (!parsed_any) {
+				throw std::invalid_argument("key-value input has no fields");
+			}
+			break;
+		}
+
+		std::string key;
+		if (input[pos] == '"' || input[pos] == '\'') {
+			key = parseQuotedKeyValue(input, pos);
+		} else {
+			size_t key_end = input.find(key_value_delimiter, pos);
+			const size_t field_end = input.find(field_delimiter, pos);
+			if (field_end != std::string_view::npos &&
+				(key_end == std::string_view::npos || field_end < key_end)) {
+				key_end = field_end;
+			}
+			if (key_end == std::string_view::npos) {
+				key_end = input.size();
+			}
+			key = trimSpaces(input.substr(pos, key_end - pos));
+			pos = key_end;
+		}
+		if (key.empty()) {
+			throw std::invalid_argument("key-value key must not be empty");
+		}
+
+		if (lenient) {
+			pos = skipSpaces(input, pos);
+		}
+		const bool has_value = input.substr(pos).starts_with(
+			key_value_delimiter);
+		if (has_value) {
+			pos += key_value_delimiter.size();
+			if (lenient) {
+				pos = skipSpaces(input, pos);
+			}
+		} else if (!accept_standalone_key) {
+			throw std::invalid_argument(
+				"key-value field is missing its key-value delimiter");
+		}
+
+		nlohmann::json value = true;
+		if (has_value) {
+			if (pos < input.size() &&
+				(input[pos] == '"' || input[pos] == '\'')) {
+				std::string parsed = parseQuotedKeyValue(input, pos);
+				if (pos < input.size()) {
+					size_t after = pos;
+					if (field_delimiter != " ") {
+						after = skipSpaces(input, after);
+					}
+					if (after < input.size() &&
+						!input.substr(after).starts_with(field_delimiter)) {
+						throw std::invalid_argument(
+							"quoted key-value value is not terminated");
+					}
+				}
+				value = std::move(parsed);
+			} else {
+				size_t value_end = input.find(field_delimiter, pos);
+				if (value_end == std::string_view::npos) {
+					value_end = input.size();
+				}
+				value = trimSpaces(input.substr(pos, value_end - pos));
+				pos = value_end;
+			}
+		}
+
+		auto existing = result.find(key);
+		if (existing == result.end()) {
+			result[key] = std::move(value);
+		} else if (value.is_boolean() && value.get<bool>()) {
+			// A standalone duplicate does not replace a value.
+		} else if (existing->is_boolean() && existing->get<bool>()) {
+			*existing = std::move(value);
+		} else if (existing->is_array()) {
+			existing->push_back(std::move(value));
+		} else {
+			nlohmann::json values = nlohmann::json::array();
+			values.push_back(*existing);
+			values.push_back(std::move(value));
+			*existing = std::move(values);
+		}
+		parsed_any = true;
+
+		if (pos == input.size()) {
+			break;
+		}
+		if (field_delimiter == " ") {
+			const size_t before = pos;
+			pos = skipSpaces(input, pos);
+			if (pos == before) {
+				throw std::invalid_argument(
+					"key-value fields are not separated");
+			}
+		} else {
+			pos = skipSpaces(input, pos);
+			if (!input.substr(pos).starts_with(field_delimiter)) {
+				throw std::invalid_argument(
+					"key-value fields are not separated");
+			}
+			pos += field_delimiter.size();
+		}
+	}
+	return result;
+}
+
 enum class Op : uint8_t {
 	Literal,     // a: constant
 	Path,        // a: path
@@ -313,10 +595,14 @@ enum class Op : uint8_t {
 	Not,         // a: operand
 	Eq, Ne, Lt, Le, Gt, Ge,
 	And, Or, Coalesce,
+	Merge,
 	Add, Sub, Mul, Div,
 	Call,        // fn; arguments in lists[first, first + count)
+	Local,       // a: local index, b: path index for an optional suffix
 	Del,         // a: top-level path
 	Assign,      // a: path, b: value
+	AssignLocal, // a: local index, b: value
+	MergeAssign, // a: path or NONE for the event root, b: object value
 	Rename,      // a: destination path, b: source path (`.a = del(.b)`)
 	AssignRoot,  // lists[first, first + 2 * count): {key constant, value} pairs
 	If,          // a: predicate, b: consequent, c: alternative or NONE
@@ -334,14 +620,17 @@ enum class Fn : uint8_t {
 	Downcase, Upcase,
 	Contains, StartsWith, EndsWith,
 	Length, Strlen,
+	ParseJson, ParseKeyValue,
 };
+
+constexpr size_t MAX_FUNCTION_ARGS = 5;
 
 struct FunctionDef {
 	std::string_view name;
 	Fn fn;
 	uint8_t required;
 	uint8_t arity;
-	std::array<std::string_view, 3> params;
+	std::array<std::string_view, MAX_FUNCTION_ARGS> params;
 	StaticType type;
 };
 
@@ -371,6 +660,10 @@ constexpr FunctionDef FUNCTIONS[] = {
 		{"value", "substring", "case_sensitive"}, StaticType::Boolean},
 	{"length", Fn::Length, 1, 1, {"value"}, StaticType::Other},
 	{"strlen", Fn::Strlen, 1, 1, {"value"}, StaticType::Other},
+	{"parse_json", Fn::ParseJson, 1, 1, {"value"}, StaticType::Other},
+	{"parse_key_value", Fn::ParseKeyValue, 1, 5,
+		{"value", "key_value_delimiter", "field_delimiter", "whitespace",
+			"accept_standalone_key"}, StaticType::Other},
 };
 
 const FunctionDef* findFunction(std::string_view name) noexcept {
@@ -394,20 +687,60 @@ struct Node {
 	uint32_t count = 0;
 };
 
+struct PathSegment {
+	std::string name;
+	size_t position = 0;
+	bool is_index = false;
+
+	static PathSegment field(std::string value) {
+		PathSegment segment;
+		segment.name = std::move(value);
+		return segment;
+	}
+
+	static PathSegment index(size_t value) {
+		PathSegment segment;
+		segment.position = value;
+		segment.is_index = true;
+		return segment;
+	}
+};
+
 struct PathRef {
-	PathRef(std::vector<std::string> parts)
+	PathRef(std::vector<PathSegment> parts)
 		: segments(std::move(parts)),
-		  key(segments.empty() ? std::string_view() : segments.front()) {}
-	PathRef(PathRef&&) noexcept = default;
+		  key(segments.empty() ? std::string_view() :
+			std::string_view(segments.front().name)) {}
+	PathRef(PathRef&& other) noexcept
+		: segments(std::move(other.segments)), key(), hint(other.hint) {
+		rebindKey();
+	}
+	PathRef& operator=(PathRef&& other) noexcept {
+		segments = std::move(other.segments);
+		hint = other.hint;
+		rebindKey();
+		return *this;
+	}
 	PathRef(const PathRef&) = delete;
 
-	std::vector<std::string> segments;
+	std::vector<PathSegment> segments;
 	// The top-level field name, segments[0]. Moving a PathRef moves the
 	// vector's buffer, not the strings in it, so the view stays valid.
 	std::string_view key;
 	// Index where the top-level field was last found. Records from one source
 	// usually share a layout, so this turns the lookup into a single compare.
 	mutable uint8_t hint = 0;
+
+	bool has_index() const noexcept {
+		return std::any_of(segments.begin(), segments.end(),
+			[](const PathSegment& segment) { return segment.is_index; });
+	}
+
+private:
+	void rebindKey() noexcept {
+		key = segments.empty() ? std::string_view() :
+			std::string_view(segments.front().name);
+	}
 };
 
 // Field names and short values are compared constantly; doing it inline
@@ -456,12 +789,14 @@ struct Program::Impl {
 	std::vector<uint32_t> lists;
 	std::vector<Value> constants;
 	std::vector<PathRef> paths;
+	std::vector<std::string> locals;
 	// Backing storage for constants and object keys; element addresses are
 	// stable, and views into it are handed out to records.
 	std::deque<std::string> strings;
 	uint32_t root = NONE;
 	bool read_only = false;
 	mutable const char* error = nullptr;
+	mutable std::string error_storage;
 
 	uint16_t heightOf(uint32_t index) const {
 		return index == NONE ? 0 : nodes[index].height;
@@ -506,9 +841,56 @@ struct Program::Impl {
 		return literal(Value::ofBytes(intern(std::move(value))));
 	}
 
-	uint32_t path(std::vector<std::string> segments) {
+	uint32_t path(std::vector<PathSegment> segments) {
 		paths.emplace_back(std::move(segments));
 		return static_cast<uint32_t>(paths.size() - 1);
+	}
+
+	uint32_t declareLocal(std::string name) {
+		for (size_t i = 0; i < locals.size(); ++i) {
+			if (locals[i] == name) {
+				return static_cast<uint32_t>(i);
+			}
+		}
+		locals.push_back(std::move(name));
+		return static_cast<uint32_t>(locals.size() - 1);
+	}
+
+	uint32_t localIndex(std::string_view name) const {
+		for (size_t i = 0; i < locals.size(); ++i) {
+			if (locals[i] == name) {
+				return static_cast<uint32_t>(i);
+			}
+		}
+		return NONE;
+	}
+
+	uint32_t localPath(std::string_view name,
+		std::vector<PathSegment> suffix) {
+		const auto local = localIndex(name);
+		if (local == NONE) {
+			throw CompileError(fmt::format(
+				"local variable '{}' is not defined", name));
+		}
+		Node node;
+		node.op = Op::Local;
+		node.a = local;
+		node.b = path(std::move(suffix));
+		node.type = StaticType::Other;
+		return add(node, 0);
+	}
+
+	uint32_t localValue(std::string_view name) {
+		return localPath(name, {});
+	}
+
+	uint32_t assignLocal(uint32_t local, uint32_t value) {
+		Node node;
+		node.op = Op::AssignLocal;
+		node.a = local;
+		node.b = value;
+		node.type = nodes[value].type;
+		return add(node, heightOf(value));
 	}
 
 	uint32_t pathValue(uint32_t path_index) {
@@ -608,18 +990,18 @@ namespace {
 
 enum class Tok : uint8_t {
 	End, Newline, Semicolon,
-	Path, String, Integer, Float, Identifier, Call,
+	Path, LocalPath, String, Integer, Float, Identifier, Call,
 	True, False, Null, If, Else, Abort,
 	LParen, RParen, LBrace, RBrace, Comma, Colon, Bang, Assign,
 	Eq, Ne, Lt, Le, Gt, Ge, And, Or, Coalesce,
-	Plus, Minus, Star, Slash,
+	Plus, Minus, Star, Slash, Pipe, PipeAssign,
 };
 
 struct Token {
 	Tok type = Tok::End;
 	size_t offset = 0;
 	std::string text;
-	std::vector<std::string> segments;
+	std::vector<PathSegment> segments;
 	uint64_t magnitude = 0;
 	double real = 0.0;
 };
@@ -702,27 +1084,69 @@ private:
 
 	void path(Token& token) {
 		token.type = Tok::Path;
-		while (peek() == '.' && (isFieldChar(peek(1)) || peek(1) == '"')) {
-			++_pos;
-			if (peek() == '"') {
-				auto segment = quoted();
-				if (segment.empty()) {
-					fail("path segments must not be empty");
-				}
-				token.segments.push_back(std::move(segment));
-				continue;
-			}
-			const size_t start = _pos;
-			while (isFieldChar(peek())) {
-				++_pos;
-			}
-			token.segments.emplace_back(_source.substr(start, _pos - start));
-		}
+		pathSuffix(token);
 		if (token.segments.empty()) {
 			++_pos;
 		}
-		if (peek() == '[') {
-			fail("array index paths are not supported");
+	}
+
+	void pathSuffix(Token& token) {
+		bool parsed_segment = false;
+		for (const auto& segment : token.segments) {
+			if (!segment.is_index) {
+				parsed_segment = true;
+			}
+		}
+		for (;;) {
+			if (peek() == '.' &&
+				(isFieldChar(peek(1)) || peek(1) == '"')) {
+				++_pos;
+				if (peek() == '"') {
+					auto segment = quoted();
+					if (segment.empty()) {
+						fail("path segments must not be empty");
+					}
+					token.segments.push_back(
+						PathSegment::field(std::move(segment)));
+				} else {
+					const size_t start = _pos;
+					while (isFieldChar(peek())) {
+						++_pos;
+					}
+					token.segments.push_back(PathSegment::field(
+						std::string(_source.substr(start, _pos - start))));
+				}
+				parsed_segment = true;
+			}
+			while (peek() == '[') {
+				if (!parsed_segment) {
+					fail("array indexes require a field path");
+				}
+				++_pos;
+				if (!isDigit(peek())) {
+					fail("array indexes must be non-negative integers");
+				}
+				const size_t start = _pos;
+				size_t index = 0;
+				while (isDigit(peek())) {
+					const size_t digit = static_cast<size_t>(peek() - '0');
+					if (index > (std::numeric_limits<size_t>::max() -
+						digit) / 10) {
+						fail("array index is too large");
+					}
+					index = index * 10 + digit;
+					++_pos;
+				}
+				if (_pos == start || peek() != ']') {
+					fail("array index must be followed by ']'");
+				}
+				++_pos;
+				token.segments.push_back(PathSegment::index(index));
+			}
+			if (!(peek() == '.' &&
+				(isFieldChar(peek(1)) || peek(1) == '"'))) {
+				break;
+			}
 		}
 	}
 
@@ -853,6 +1277,10 @@ private:
 			token.type = Tok::Abort;
 		} else if (peek() == '(' || (peek() == '!' && peek(1) == '(')) {
 			token.type = Tok::Call;
+			} else if (peek() == '.' || peek() == '[') {
+				token.type = Tok::LocalPath;
+				token.segments.push_back(PathSegment::field(token.text));
+				pathSuffix(token);
 		} else {
 			token.type = Tok::Identifier;
 		}
@@ -881,10 +1309,13 @@ private:
 				two(Tok::And);
 				return;
 			case '|':
-				if (following != '|') {
-					fail("object merging ('|' and '|=') is not supported");
+				if (following == '|') {
+					two(Tok::Or);
+				} else if (following == '=') {
+					two(Tok::PipeAssign);
+				} else {
+					one(Tok::Pipe);
 				}
-				two(Tok::Or);
 				return;
 			case '?':
 				if (following != '?') {
@@ -1051,6 +1482,9 @@ private:
 				return _out.add(node, 0);
 			}
 			case Tok::Path:
+				if (peek(1).type == Tok::PipeAssign) {
+					return mergeAssignment();
+				}
 				if (peek(1).type == Tok::Assign) {
 					return assignment();
 				}
@@ -1059,9 +1493,22 @@ private:
 						"(`.ok, err = ...`) is not supported");
 				}
 				break;
+			case Tok::LocalPath:
+				if (peek(1).type == Tok::Assign) {
+					return assignment();
+				}
+				if (peek(1).type == Tok::Comma) {
+					fail(peek(1), "error-capturing assignment "
+						"(`local, err = ...`) is not supported");
+				}
+				break;
 			case Tok::Identifier:
-				if (peek(1).type == Tok::Assign || peek(1).type == Tok::Comma) {
-					fail(peek(), "local variables are not supported");
+				if (peek(1).type == Tok::Assign) {
+					return assignment();
+				}
+				if (peek(1).type == Tok::Comma) {
+					fail(peek(1), "error-capturing assignment "
+						"(`local, err = ...`) is not supported");
 				}
 				break;
 			default:
@@ -1093,6 +1540,15 @@ private:
 		const Token target = next();
 		next();
 		skipNewlines();
+		const bool local_assignment = target.type == Tok::Identifier;
+		if (target.type == Tok::LocalPath) {
+			fail(target, "assigning to a nested local path is not supported");
+		}
+		if (local_assignment) {
+			const auto local = _out.declareLocal(target.text);
+			const auto value = expression();
+			return _out.assignLocal(local, value);
+		}
 		if (_out.read_only) {
 			fail(target, "conditions cannot modify the event");
 		}
@@ -1118,6 +1574,25 @@ private:
 		node.op = Op::Assign;
 		node.b = value;
 		node.type = produced.type;
+		return _out.add(node, _out.heightOf(value));
+	}
+
+	uint32_t mergeAssignment() {
+		const Token target = next();
+		next();
+		skipNewlines();
+		if (_out.read_only) {
+			fail(target, "conditions cannot modify the event");
+		}
+		if (target.segments.size() > 1) {
+			fail(target, "merging into nested paths is not supported");
+		}
+		const auto value = expression();
+		Node node;
+		node.op = Op::MergeAssign;
+		node.a = target.segments.empty()
+			? NONE : _out.path(target.segments);
+		node.b = value;
 		return _out.add(node, _out.heightOf(value));
 	}
 
@@ -1182,10 +1657,21 @@ private:
 	}
 
 	uint32_t coalesce() {
-		return leftAssociative([this] { return logical(); },
+		return leftAssociative([this] { return merge(); },
 			[](Tok type, Op& op) {
 				op = Op::Coalesce;
 				return type == Tok::Coalesce;
+			});
+	}
+
+	uint32_t merge() {
+		return leftAssociative([this] { return logical(); },
+			[](Tok type, Op& op) {
+				if (type == Tok::Pipe) {
+					op = Op::Merge;
+					return true;
+				}
+				return false;
 			});
 	}
 
@@ -1302,11 +1788,17 @@ private:
 					fail(token, "reading the whole event (`.`) is not supported");
 				}
 				return _out.pathValue(_out.path(next().segments));
+			case Tok::LocalPath: {
+				const auto local = next();
+				return _out.localPath(local.segments.front().name,
+					std::vector<PathSegment>(
+						local.segments.begin() + 1,
+						local.segments.end()));
+			}
 			case Tok::Call:
 				return call();
 			case Tok::Identifier:
-				fail(token, fmt::format("unknown identifier '{}' (local "
-					"variables are not supported)", token.text));
+				return _out.localValue(next().text);
 			default:
 				fail(token, "expected an expression");
 		}
@@ -1344,7 +1836,7 @@ private:
 				? _out.exists(path) : _out.del(path);
 		}
 
-		std::array<uint32_t, 3> slots;
+		std::array<uint32_t, MAX_FUNCTION_ARGS> slots;
 		slots.fill(NONE);
 		size_t positional = 0;
 		while (peek().type != Tok::RParen) {
@@ -1380,19 +1872,24 @@ private:
 		}
 		expect(Tok::RParen, "')'");
 
-		uint32_t count = 0;
-		for (uint32_t i = 0; i < function->arity; ++i) {
-			if (slots[i] == NONE) {
-				continue;
+		size_t count = 0;
+		for (size_t i = 0; i < function->arity; ++i) {
+			if (slots[i] != NONE) {
+				count = i + 1;
 			}
-			if (count != i) {
-				break;
-			}
-			++count;
 		}
-		const bool has_gap = std::count_if(slots.begin(), slots.end(),
-			[](uint32_t slot) { return slot != NONE; }) != count;
-		if (count < function->required || has_gap) {
+		for (size_t i = 0; i < function->required; ++i) {
+			if (slots[i] == NONE) {
+				fail(name, fmt::format("{} is missing argument '{}'",
+					function->name, function->params[i]));
+			}
+		}
+		for (size_t i = 0; i < count; ++i) {
+			if (slots[i] == NONE) {
+				slots[i] = _out.literal(Value());
+			}
+		}
+		if (count < function->required) {
 			fail(name, fmt::format("{} is missing argument '{}'",
 				function->name, function->params[count]));
 		}
@@ -1401,9 +1898,9 @@ private:
 		node.fn = function->fn;
 		node.type = function->type;
 		node.first = static_cast<uint32_t>(_out.lists.size());
-		node.count = count;
+		node.count = static_cast<uint32_t>(count);
 		uint16_t height = 0;
-		for (uint32_t i = 0; i < count; ++i) {
+		for (size_t i = 0; i < count; ++i) {
 			_out.lists.push_back(slots[i]);
 			height = std::max(height, _out.heightOf(slots[i]));
 		}
@@ -1447,7 +1944,7 @@ public:
 					"condition '{}' requires a field", key));
 			}
 			field_used = true;
-			return _out.path({field});
+			return _out.path({PathSegment::field(field)});
 		};
 
 		for (const auto& [key, value] : predicate.items()) {
@@ -1552,7 +2049,8 @@ private:
 class Exec {
 public:
 	Exec(const Program::Impl& program, StackLogFrame& frame, Arena& arena)
-		: _program(program), _frame(frame), _arena(arena) {}
+		: _program(program), _frame(frame), _arena(arena),
+		  _locals(program.locals.size()) {}
 
 	// The nodes that make up almost every condition are handled here, in a
 	// function small enough to stay cheap to call; everything else goes
@@ -1565,6 +2063,9 @@ public:
 				return Outcome::Ok;
 			case Op::Path:
 				load(_program.paths[node.a], out);
+				return Outcome::Ok;
+			case Op::Local:
+				loadLocal(node.a, _program.paths[node.b], out);
 				return Outcome::Ok;
 			case Op::Exists: {
 				const PathRef& path = _program.paths[node.a];
@@ -1619,6 +2120,7 @@ private:
 	const Program::Impl& _program;
 	StackLogFrame& _frame;
 	Arena& _arena;
+	std::vector<Value> _locals;
 
 	__attribute__((noinline))
 	Outcome evalGeneral(const Node& node, Value& out) {
@@ -1658,6 +2160,13 @@ private:
 				VRL_TRY(eval(node.b, right));
 				return arithmetic(node.op, left, right, out);
 			}
+			case Op::Merge: {
+				Value left;
+				Value right;
+				VRL_TRY(eval(node.a, left));
+				VRL_TRY(eval(node.b, right));
+				return mergeValues(left, right, out);
+			}
 			case Op::Call:
 				return call(node, out);
 			case Op::Del:
@@ -1666,6 +2175,27 @@ private:
 			case Op::Assign:
 				VRL_TRY(eval(node.b, out));
 				return store(_program.paths[node.a], out);
+			case Op::AssignLocal:
+				VRL_TRY(eval(node.b, out));
+				_locals[node.a] = out;
+				return Outcome::Ok;
+			case Op::MergeAssign: {
+				Value right;
+				VRL_TRY(eval(node.b, right));
+				if (node.a == NONE) {
+					return mergeIntoFrame(right, out);
+				}
+				MsgPackElement* target = find(_program.paths[node.a]);
+				if (!target) {
+					return fail("object merge target does not exist");
+				}
+				Value left = fromElement(*target);
+				Value merged;
+				VRL_TRY(mergeValues(left, right, merged));
+				*target = toElement(_program.paths[node.a].key, merged);
+				out.setNull();
+				return Outcome::Ok;
+			}
 			case Op::Rename:
 				return rename(_program.paths[node.a],
 					_program.paths[node.b], out);
@@ -1718,6 +2248,12 @@ private:
 		return Outcome::Error;
 	}
 
+	Outcome fail(std::string reason) {
+		_program.error_storage = std::move(reason);
+		_program.error = _program.error_storage.c_str();
+		return Outcome::Error;
+	}
+
 	MsgPackElement* find(const PathRef& path) {
 		const std::string_view key = path.key;
 		MsgPackElement* elements = _frame.elements.data();
@@ -1734,9 +2270,71 @@ private:
 		return nullptr;
 	}
 
+	Outcome mergeValues(const Value& left, const Value& right, Value& out) {
+		if (left.kind != Kind::Opaque ||
+			left.opaque != MsgPackType::Map ||
+			right.kind != Kind::Opaque ||
+			right.opaque != MsgPackType::Map) {
+			return fail("object merge requires two maps");
+		}
+		try {
+			const auto* left_begin =
+				reinterpret_cast<const uint8_t*>(left.bytes.data());
+			const auto* right_begin =
+				reinterpret_cast<const uint8_t*>(right.bytes.data());
+			auto merged = nlohmann::json::from_msgpack(
+				left_begin, left_begin + left.bytes.size(), true, false);
+			auto overlay = nlohmann::json::from_msgpack(
+				right_begin, right_begin + right.bytes.size(), true, false);
+			if (merged.is_discarded() || overlay.is_discarded() ||
+				!merged.is_object() || !overlay.is_object()) {
+				return fail("object merge requires two maps");
+			}
+			for (auto& [key, value] : overlay.items()) {
+				merged[key] = std::move(value);
+			}
+			return jsonValue(merged, out);
+		} catch (const std::exception& error) {
+			return fail(fmt::format(
+				"object merge failed: {}", error.what()));
+		}
+	}
+
+	Outcome mergeIntoFrame(const Value& right, Value& out) {
+		if (right.kind != Kind::Opaque ||
+			right.opaque != MsgPackType::Map) {
+			return fail("object merge requires a map");
+		}
+		const StackLogFrame overlay =
+			parse_msgpack_map_zero_copy(right.bytes);
+		for (size_t i = 0; i < overlay.count; ++i) {
+			MsgPackElement* existing = nullptr;
+			for (size_t j = 0; j < _frame.count; ++j) {
+				if (sameBytes(_frame.elements[j].key,
+					overlay.elements[i].key)) {
+					existing = &_frame.elements[j];
+					break;
+				}
+			}
+			if (existing) {
+				*existing = overlay.elements[i];
+				continue;
+			}
+			if (_frame.count >= MAX_FIELDS_PER_LOG) {
+				return fail("the event already holds the maximum number of fields");
+			}
+			_frame.elements[_frame.count++] = overlay.elements[i];
+		}
+		out.setNull();
+		return Outcome::Ok;
+	}
+
 	// A missing path reads as null; the result tells the two apart.
 	bool load(const PathRef& path, Value& out) {
 		if (path.segments.size() != 1) {
+			if (path.has_index()) {
+				return loadIndexed(path, out);
+			}
 			return loadNested(path, out);
 		}
 		const MsgPackElement* top = find(path);
@@ -1759,13 +2357,17 @@ private:
 		}
 		MsgPackElement current = *top;
 		for (size_t i = 1; i < path.segments.size(); ++i) {
+			if (path.segments[i].is_index) {
+				out.setNull();
+				return false;
+			}
 			if (current.type != MsgPackType::Map) {
 				out.setNull();
 				return false;
 			}
 			const StackLogFrame nested =
 				parse_msgpack_map_zero_copy(current.val);
-			auto child = nested.find(path.segments[i]);
+			auto child = nested.find(path.segments[i].name);
 			if (!child) {
 				out.setNull();
 				return false;
@@ -1774,6 +2376,82 @@ private:
 		}
 		readElement(current, out);
 		return true;
+	}
+
+	bool loadLocal(uint32_t local, const PathRef& path, Value& out) {
+		if (local >= _locals.size()) {
+			out.setNull();
+			return false;
+		}
+		if (path.segments.empty()) {
+			out = _locals[local];
+			return true;
+		}
+		return loadJsonPath(_locals[local], path, 0, out);
+	}
+
+	bool loadIndexed(const PathRef& path, Value& out) {
+		const MsgPackElement* top = find(path);
+		if (!top || (top->type != MsgPackType::Map &&
+			top->type != MsgPackType::Array)) {
+			out.setNull();
+			return false;
+		}
+		return loadJsonPath(fromElement(*top), path, 1, out);
+	}
+
+	bool loadJsonPath(const Value& base, const PathRef& path,
+		size_t start, Value& out) {
+		if (start == path.segments.size()) {
+			out = base;
+			return true;
+		}
+		if (base.kind != Kind::Opaque) {
+			out.setNull();
+			return false;
+		}
+		const auto* begin =
+			reinterpret_cast<const uint8_t*>(base.bytes.data());
+		const auto* end = begin + base.bytes.size();
+		nlohmann::json current;
+		try {
+			current = nlohmann::json::from_msgpack(
+				begin, end, true, false);
+		} catch (const std::exception& error) {
+			fail(fmt::format(
+				"could not decode indexed path: {}", error.what()));
+			out.setNull();
+			return false;
+		}
+		if (current.is_discarded()) {
+			out.setNull();
+			return false;
+		}
+		for (size_t i = start; i < path.segments.size(); ++i) {
+			const auto& segment = path.segments[i];
+			if (segment.is_index) {
+				if (!current.is_array() ||
+					segment.position >= current.size()) {
+					out.setNull();
+					return false;
+				}
+				nlohmann::json next = current[segment.position];
+				current = std::move(next);
+				continue;
+			}
+			if (!current.is_object()) {
+				out.setNull();
+				return false;
+			}
+			auto child = current.find(segment.name);
+			if (child == current.end()) {
+				out.setNull();
+				return false;
+			}
+			nlohmann::json next = *child;
+			current = std::move(next);
+		}
+		return jsonValue(current, out) == Outcome::Ok;
 	}
 
 	std::string_view wireBytes(const Value& value, uint64_t bits) {
@@ -2087,7 +2765,7 @@ private:
 
 	__attribute__((noinline))
 	Outcome call(const Node& node, Value& out) {
-		Value arguments[3];
+		Value arguments[MAX_FUNCTION_ARGS];
 		for (uint32_t i = 0; i < node.count; ++i) {
 			VRL_TRY(eval(_program.lists[node.first + i], arguments[i]));
 		}
@@ -2130,7 +2808,8 @@ private:
 			case Fn::EndsWith: {
 				const Value& needle = arguments[1];
 				bool case_sensitive = true;
-				if (node.count == 3) {
+				if (node.count == 3 &&
+					arguments[2].kind != Kind::Null) {
 					if (arguments[2].kind != Kind::Boolean) {
 						return fail("case_sensitive must be a boolean");
 					}
@@ -2158,9 +2837,112 @@ private:
 				out = Value::ofInteger(static_cast<int64_t>(size));
 				return Outcome::Ok;
 			}
+			case Fn::ParseJson: {
+				if (value.kind != Kind::Bytes) {
+					return fail("parse_json: expected a string");
+				}
+				try {
+					const auto parsed = nlohmann::json::parse(
+						std::string(value.bytes));
+					return jsonValue(parsed, out);
+				} catch (const std::exception& error) {
+					return fail(fmt::format(
+						"parse_json: {}", error.what()));
+				}
+			}
+			case Fn::ParseKeyValue: {
+				if (value.kind != Kind::Bytes) {
+					return fail("parse_key_value: expected a string");
+				}
+				std::string_view key_value_delimiter = "=";
+				std::string_view field_delimiter = " ";
+				std::string_view whitespace = "lenient";
+				bool accept_standalone_key = true;
+				auto stringArgument = [&](size_t index, const char* name,
+					std::string_view& target) -> Outcome {
+					if (node.count <= index ||
+						arguments[index].kind == Kind::Null) {
+						return Outcome::Ok;
+					}
+					if (arguments[index].kind != Kind::Bytes) {
+						return fail(fmt::format(
+							"parse_key_value: {} must be a string", name));
+					}
+					target = arguments[index].bytes;
+					return Outcome::Ok;
+				};
+				VRL_TRY(stringArgument(
+					1, "key_value_delimiter", key_value_delimiter));
+				VRL_TRY(stringArgument(2, "field_delimiter", field_delimiter));
+				VRL_TRY(stringArgument(3, "whitespace", whitespace));
+				if (node.count > 4 &&
+					arguments[4].kind != Kind::Null) {
+					if (arguments[4].kind != Kind::Boolean) {
+						return fail(
+							"parse_key_value: accept_standalone_key must be a boolean");
+					}
+					accept_standalone_key = arguments[4].boolean;
+				}
+				try {
+					const auto parsed = parseKeyValueText(value.bytes,
+						key_value_delimiter, field_delimiter, whitespace,
+						accept_standalone_key);
+					return jsonValue(parsed, out);
+				} catch (const std::exception& error) {
+					return fail(fmt::format(
+						"parse_key_value: {}", error.what()));
+				}
+			}
 			default:
 				return fail("invalid function");
 		}
+	}
+
+	Outcome jsonValue(const nlohmann::json& value, Value& out) {
+		if (value.is_null()) {
+			out.setNull();
+			return Outcome::Ok;
+		}
+		if (value.is_boolean()) {
+			out.setBoolean(value.get<bool>());
+			return Outcome::Ok;
+		}
+		if (value.is_number_unsigned()) {
+			const auto number = value.get<uint64_t>();
+			if (number > static_cast<uint64_t>(
+					std::numeric_limits<int64_t>::max())) {
+				return fail("parsed JSON integer is out of range");
+			}
+			out.setInteger(static_cast<int64_t>(number));
+			return Outcome::Ok;
+		}
+		if (value.is_number_integer()) {
+			out.setInteger(value.get<int64_t>());
+			return Outcome::Ok;
+		}
+		if (value.is_number_float()) {
+			out = Value::ofFloat(value.get<double>());
+			return Outcome::Ok;
+		}
+		if (value.is_string()) {
+			out = Value::ofBytes(_arena.store(
+				value.get_ref<const std::string&>()));
+			return Outcome::Ok;
+		}
+		if (!value.is_object() && !value.is_array()) {
+			return fail("parsed JSON has an unsupported value type");
+		}
+		std::string encoded;
+		try {
+			appendJsonMsgPack(value, encoded);
+		} catch (const std::exception& error) {
+			return fail(fmt::format(
+				"could not encode parsed JSON: {}", error.what()));
+		}
+		out.kind = Kind::Opaque;
+		out.opaque = value.is_object() ? MsgPackType::Map : MsgPackType::Array;
+		out.bytes = _arena.store(encoded);
+		return Outcome::Ok;
 	}
 
 	Outcome expect(const Value& value, Kind kind, Value& out) {

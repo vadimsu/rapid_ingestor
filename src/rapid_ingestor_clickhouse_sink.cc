@@ -9,6 +9,7 @@
 #include <seastar/core/smp.hh>
 #include <seastar/core/with_timeout.hh>
 #include <seastar/util/defer.hh>
+#include "nlohmann/json.hpp"
 
 namespace RapidIngestor {
 
@@ -141,6 +142,17 @@ inline void appendChar(std::string& out, char value) {
 	out.push_back(value);
 }
 
+inline void encodeOpaqueAsJson(std::string& out, std::string_view raw) {
+	const auto* begin = reinterpret_cast<const uint8_t*>(raw.data());
+	const auto* end = begin + raw.size();
+	const auto value = nlohmann::json::from_msgpack(begin, end, true, false);
+	if (value.is_discarded()) {
+		out += "null";
+	} else {
+		out += value.dump();
+	}
+}
+
 // Renders one field's value as JSON, recursing into nested maps (captured by
 // parse_msgpack_map_zero_copy() as a raw, not-yet-decoded msgpack span).
 inline void encodeValueAsJson(std::string& out, const MsgPackElement& elem) {
@@ -169,6 +181,9 @@ inline void encodeValueAsJson(std::string& out, const MsgPackElement& elem) {
 			detail::appendChar(out, '}');
 			break;
 		}
+		case MsgPackType::Array:
+			encodeOpaqueAsJson(out, elem.val);
+			break;
 		case MsgPackType::Boolean:
 			out += (!elem.val.empty() && elem.val[0] != 0) ? "true" : "false";
 			break;
@@ -212,6 +227,9 @@ inline void encodeValueAsFlatText(std::string& out, const MsgPackElement& elem) 
 			appendChar(out, '}');
 			break;
 		}
+		case MsgPackType::Array:
+			encodeOpaqueAsJson(out, elem.val);
+			break;
 		case MsgPackType::Boolean:
 			out += (!elem.val.empty() && elem.val[0] != 0) ? "true" : "false";
 			break;

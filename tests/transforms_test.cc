@@ -172,7 +172,7 @@ void test_conditions() {
 	CHECK(rejects_condition("\"text\""));
 	CHECK(rejects_condition(".status =="));
 	CHECK(rejects_condition("unknown_function(.status)"));
-	CHECK(rejects_condition(".items[0] == 1"));
+	CHECK(!rejects_condition(".items[0] == 1"));
 	CHECK(rejects_condition("contains(.message)"));
 }
 
@@ -210,6 +210,215 @@ void test_declarative_conditions() {
 		json{{"field", "status"}}); }));
 	CHECK(rejects([] { Vrl::Program::conditionFromJson(
 		json{{"type", "is_log"}}); }));
+}
+
+void test_parsing_functions() {
+	{
+		auto record = sample_record();
+		record.text("json_value",
+			R"({"name":"api","count":4,"nested":{"ok":true},"items":[1,"two"]})");
+		Vrl::Arena arena;
+		auto frame = record.frame;
+		auto program = Vrl::Program::compile(
+			".parsed = parse_json!(.json_value)");
+		CHECK(program.run(frame, arena) == Vrl::Outcome::Ok);
+		auto* parsed = field(frame, "parsed");
+		CHECK(parsed && parsed->type == MsgPackType::Map);
+		if (parsed && parsed->type == MsgPackType::Map) {
+			auto object = parse_msgpack_map_zero_copy(parsed->val);
+			CHECK(is_text(object, "name", "api"));
+			CHECK(is_integer(object, "count", 4));
+			auto* nested = field(object, "nested");
+			CHECK(nested && nested->type == MsgPackType::Map);
+			if (nested && nested->type == MsgPackType::Map) {
+				auto nested_object = parse_msgpack_map_zero_copy(nested->val);
+				auto* ok = field(nested_object, "ok");
+				CHECK(ok && ok->type == MsgPackType::Boolean &&
+					!ok->val.empty() && ok->val[0] != 0);
+			}
+			auto* items = field(object, "items");
+			CHECK(items && items->type == MsgPackType::Array);
+		}
+		CHECK(remap(".first_item = .parsed.items[1]", frame, arena) ==
+			Vrl::Outcome::Ok);
+		CHECK(is_text(frame, "first_item", "two"));
+	}
+	{
+		Record record;
+		record.text("json_value", R"([1, "two", false])");
+		Vrl::Arena arena;
+		auto frame = record.frame;
+		CHECK(remap(".parsed = parse_json!(.json_value)", frame, arena) ==
+			Vrl::Outcome::Ok);
+		auto* parsed = field(frame, "parsed");
+		CHECK(parsed && parsed->type == MsgPackType::Array);
+	}
+	{
+		Record record;
+		record.text("key_value",
+			R"(name="api service" count=4 tag=one tag=two flag)");
+		Vrl::Arena arena;
+		auto frame = record.frame;
+		CHECK(remap(".parsed = parse_key_value!(.key_value)",
+			frame, arena) == Vrl::Outcome::Ok);
+		auto* parsed = field(frame, "parsed");
+		CHECK(parsed && parsed->type == MsgPackType::Map);
+		if (parsed && parsed->type == MsgPackType::Map) {
+			auto object = parse_msgpack_map_zero_copy(parsed->val);
+			CHECK(is_text(object, "name", "api service"));
+			CHECK(is_text(object, "count", "4"));
+			auto* flag = field(object, "flag");
+			CHECK(flag && flag->type == MsgPackType::Boolean &&
+				!flag->val.empty() && flag->val[0] != 0);
+			auto* tags = field(object, "tag");
+			CHECK(tags && tags->type == MsgPackType::Array);
+		}
+	}
+	{
+		Record record;
+		record.text("key_value", "a:1,b:2,flag");
+		Vrl::Arena arena;
+		auto frame = record.frame;
+		CHECK(remap(
+			".parsed = parse_key_value!(.key_value, \":\", \",\", "
+			"\"lenient\", true)",
+			frame, arena) == Vrl::Outcome::Ok);
+		auto object = parse_msgpack_map_zero_copy(field(frame, "parsed")->val);
+		CHECK(is_text(object, "a", "1"));
+		CHECK(is_text(object, "b", "2"));
+		CHECK(field(object, "flag") != nullptr);
+	}
+	{
+		Record record;
+		record.text("key_value", "a:1,b:2");
+		Vrl::Arena arena;
+		auto frame = record.frame;
+		CHECK(remap(
+			".parsed = parse_key_value!(.key_value, "
+			"field_delimiter: \",\", key_value_delimiter: \":\")",
+			frame, arena) == Vrl::Outcome::Ok);
+		auto object = parse_msgpack_map_zero_copy(field(frame, "parsed")->val);
+		CHECK(is_text(object, "a", "1"));
+		CHECK(is_text(object, "b", "2"));
+	}
+	{
+		Record record;
+		record.text("key_value", "missing_delimiter");
+		Vrl::Arena arena;
+		auto frame = record.frame;
+		auto program = Vrl::Program::compile(
+			".parsed = parse_key_value!(.key_value, \"=\", \" \", "
+			"\"lenient\", false)");
+		CHECK(program.run(frame, arena) == Vrl::Outcome::Error);
+		CHECK(program.lastError() &&
+			std::string_view(program.lastError()).find("parse_key_value") !=
+				std::string_view::npos);
+	}
+	{
+		Record record;
+		record.text("message",
+			R"(service.name=checkout,metric_name=cpu,payload="{\"scopeMetrics\":[{\"metrics\":[{\"name\":\"cpu\",\"gauge\":{\"dataPoints\":[{\"asDouble\":1.5}]}}]}]}")");
+		Vrl::Arena arena;
+		auto frame = record.frame;
+		const auto source =
+			R"(parsed_kv = parse_key_value!(.message, key_value_delimiter: "=", field_delimiter: ",")
+.service_name = parsed_kv."service.name"
+.metric_name = parsed_kv.metric_name
+payload = parse_json!(parsed_kv.payload)
+metric = payload.scopeMetrics[0].metrics[0]
+.extracted_metric_name = metric.name
+.gauge_data_point = metric.gauge.dataPoints[0].asDouble ?? metric.gauge.dataPoints[0].asInt
+del(.message))";
+		auto program = Vrl::Program::compile(source);
+		CHECK(program.run(frame, arena) == Vrl::Outcome::Ok);
+		CHECK(is_text(frame, "service_name", "checkout"));
+		CHECK(is_text(frame, "metric_name", "cpu"));
+		CHECK(is_text(frame, "extracted_metric_name", "cpu"));
+		auto* point = field(frame, "gauge_data_point");
+		CHECK(point && point->type == MsgPackType::Float &&
+			point->as_float() == 1.5);
+		CHECK(!field(frame, "message"));
+		CHECK(!field(frame, "parsed_kv"));
+		CHECK(!field(frame, "payload"));
+		CHECK(!field(frame, "metric"));
+	}
+	{
+		Record record;
+		record.text("json_value", "{invalid");
+		Vrl::Arena arena;
+		auto frame = record.frame;
+		auto program = Vrl::Program::compile(
+			".parsed = parse_json!(.json_value)");
+		CHECK(program.run(frame, arena) == Vrl::Outcome::Error);
+		CHECK(program.lastError() &&
+			std::string_view(program.lastError()).find("parse_json") !=
+				std::string_view::npos);
+	}
+}
+
+void test_object_merge() {
+	{
+		Record record;
+		record.text("left_json", R"({"left":1,"shared":"left"})")
+			.text("right_json", R"({"right":2,"shared":"right"})");
+		Vrl::Arena arena;
+		auto frame = record.frame;
+		auto program = Vrl::Program::compile(
+			"left = parse_json!(.left_json)\n"
+			"right = parse_json!(.right_json)\n"
+			".merged = left | right");
+		CHECK(program.run(frame, arena) == Vrl::Outcome::Ok);
+		auto* merged = field(frame, "merged");
+		CHECK(merged && merged->type == MsgPackType::Map);
+		if (merged && merged->type == MsgPackType::Map) {
+			auto object = parse_msgpack_map_zero_copy(merged->val);
+			CHECK(is_integer(object, "left", 1));
+			CHECK(is_integer(object, "right", 2));
+			CHECK(is_text(object, "shared", "right"));
+		}
+	}
+	{
+		Record record;
+		record.text("right_json", R"({"added":2,"status":"merged"})");
+		Vrl::Arena arena;
+		auto frame = record.frame;
+		auto program = Vrl::Program::compile(
+			"right = parse_json!(.right_json)\n"
+			". |= right");
+		CHECK(program.run(frame, arena) == Vrl::Outcome::Ok);
+		CHECK(is_text(frame, "status", "merged"));
+		CHECK(is_integer(frame, "added", 2));
+	}
+	{
+		Record record;
+		record.text("left_json", R"({"left":1})")
+			.text("right_json", R"({"right":2})");
+		Vrl::Arena arena;
+		auto frame = record.frame;
+		auto program = Vrl::Program::compile(
+			".target = parse_json!(.left_json)\n"
+			"right = parse_json!(.right_json)\n"
+			".target |= right");
+		CHECK(program.run(frame, arena) == Vrl::Outcome::Ok);
+		auto* target = field(frame, "target");
+		CHECK(target && target->type == MsgPackType::Map);
+		if (target && target->type == MsgPackType::Map) {
+			auto object = parse_msgpack_map_zero_copy(target->val);
+			CHECK(is_integer(object, "left", 1));
+			CHECK(is_integer(object, "right", 2));
+		}
+	}
+	{
+		auto record = sample_record();
+		Vrl::Arena arena;
+		auto frame = record.frame;
+		auto program = Vrl::Program::compile(
+			". |= .status + \" suffix\"");
+		CHECK(program.run(frame, arena) == Vrl::Outcome::Error);
+		CHECK(program.lastError() &&
+			std::string_view(program.lastError()).find(
+				"object merge requires") != std::string_view::npos);
+	}
 }
 
 void test_remap() {
@@ -287,7 +496,14 @@ void test_remap() {
 		CHECK(remap(".n = 1 / 0", frame, arena) == Vrl::Outcome::Error);
 	}
 	CHECK(rejects([] { Vrl::Program::compile(".a.b = 1"); }));
-	CHECK(rejects([] { Vrl::Program::compile("x = 1"); }));
+	{
+		auto record = sample_record();
+		auto frame = record.frame;
+		auto program = Vrl::Program::compile("x = 1\n.y = x");
+		CHECK(program.run(frame, arena) == Vrl::Outcome::Ok);
+		CHECK(is_integer(frame, "y", 1));
+		CHECK(!field(frame, "x"));
+	}
 	CHECK(rejects([] { Vrl::Program::compile(". = .status"); }));
 }
 
@@ -428,6 +644,8 @@ void test_describe() {
 int main() {
 	test_conditions();
 	test_declarative_conditions();
+	test_parsing_functions();
+	test_object_merge();
 	test_remap();
 	test_sample();
 	test_throttle();

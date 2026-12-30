@@ -17,8 +17,10 @@
 //
 // Values read from a record stay string_views into the record's own storage.
 // Only values a program creates (converted numbers, concatenated or
-// case-folded strings) are written to an Arena, so evaluating a program does
-// not allocate once the arena has grown to its working size.
+// case-folded strings, parsed maps and arrays) are written to an Arena, so
+// scalar evaluation does not allocate once the arena has grown to its working
+// size. Parsing functions use temporary decoder storage before copying their
+// result into the arena.
 namespace RapidIngestor::Vrl {
 
 // Bump allocator for values created while handling one record. Memory stays

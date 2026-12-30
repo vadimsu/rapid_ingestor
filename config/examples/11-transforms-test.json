@@ -1,0 +1,126 @@
+{
+  "schema_version": 1,
+  "_comment": "Finite, deterministic companion configuration for tests/transforms_system_test.py. The test generator emits one item per batch and uses a fixed trace ID, so the keyed sample intentionally keeps ERROR traces and drops OK traces.",
+  "sources": {
+    "otlp_in": {
+      "type": "opentelemetry",
+      "grpc": {
+        "address": "127.0.0.1:4317"
+      }
+    }
+  },
+  "transforms": {
+    "drop_debug_logs": {
+      "type": "filter",
+      "inputs": ["otlp_in.logs"],
+      "condition": ".severity != \"DEBUG\" && exists(.\"service.name\")"
+    },
+    "drop_debug_logs_debug": {
+      "type": "filter",
+      "inputs": ["otlp_in.logs"],
+      "condition": ".severity == \"DEBUG\" && exists(.\"service.name\")"
+    },
+    "shape_logs": {
+      "type": "remap",
+      "inputs": ["drop_debug_logs", "drop_debug_logs_debug"],
+      "source": ".service = del(.\"service.name\")\n.is_error = .severity == \"ERROR\" || .severity == \"FATAL\"\n.body_bytes = length(string!(.log_body))\ndel(.payload)",
+      "drop_on_error": true,
+      "reroute_dropped": true
+    },
+    "logs_by_severity": {
+      "type": "route",
+      "inputs": ["shape_logs"],
+      "route": {
+        "errors": ".is_error == true"
+      }
+    },
+    "limit_routine_logs": {
+      "type": "throttle",
+      "inputs": ["logs_by_severity._unmatched"],
+      "threshold": 5,
+      "window_secs": 3600,
+      "key_field": "{{ service }}"
+    },
+    "sample_traces": {
+      "type": "sample",
+      "inputs": ["otlp_in.traces"],
+      "rate": 10,
+      "key_field": "trace_id",
+      "exclude": {
+        "field": "status",
+        "equals": "ERROR"
+      }
+    },
+    "production_metrics": {
+      "type": "filter",
+      "inputs": ["otlp_in.metrics"],
+      "condition": {
+        "all": [
+          { "field": "environment", "equals": "test" },
+          { "field": "metric_name", "exists": true }
+        ]
+      }
+    }
+  },
+  "sinks": {
+    "error_logs": {
+      "type": "clickhouse",
+      "inputs": ["logs_by_severity.errors"],
+      "table": "transforms_test_error_logs",
+      "mode": "raw_text",
+      "columns": [
+        { "source": "service", "target_column": "service", "type": "string" },
+        { "source": "severity", "target_column": "severity", "type": "string" },
+        { "source": "log_body", "target_column": "log_body", "type": "string" },
+        { "source": "body_bytes", "target_column": "body_bytes", "type": "int64" },
+        { "source": "trace_id", "target_column": "trace_id", "type": "string" }
+      ],
+      "max_batch_bytes": 1024
+    },
+    "routine_logs": {
+      "type": "clickhouse",
+      "inputs": ["limit_routine_logs"],
+      "table": "transforms_test_routine_logs",
+      "mode": "raw_text",
+      "columns": [
+        { "source": "service", "target_column": "service", "type": "string" },
+        { "source": "severity", "target_column": "severity", "type": "string" },
+        { "source": "log_body", "target_column": "log_body", "type": "string" }
+      ],
+      "max_batch_bytes": 1024
+    },
+    "rejected_logs": {
+      "type": "clickhouse",
+      "inputs": ["shape_logs.dropped"],
+      "table": "transforms_test_rejected_logs",
+      "mode": "json",
+      "max_batch_bytes": 1024
+    },
+    "traces": {
+      "type": "clickhouse",
+      "inputs": ["sample_traces"],
+      "table": "transforms_test_sampled_traces",
+      "mode": "raw_text",
+      "columns": [
+        { "source": "service.name", "target_column": "service_name", "type": "string" },
+        { "source": "trace_id", "target_column": "trace_id", "type": "string" },
+        { "source": "span_id", "target_column": "span_id", "type": "string" },
+        { "source": "status", "target_column": "status", "type": "string" },
+        { "source": "sample_rate", "target_column": "sample_rate", "type": "string" }
+      ],
+      "max_batch_bytes": 1024
+    },
+    "metrics": {
+      "type": "clickhouse",
+      "inputs": ["production_metrics"],
+      "table": "transforms_test_metrics",
+      "mode": "raw_text",
+      "columns": [
+        { "source": "service.name", "target_column": "service_name", "type": "string" },
+        { "source": "environment", "target_column": "environment", "type": "string" },
+        { "source": "metric_name", "target_column": "metric_name", "type": "string" }
+      ],
+      "max_batch_bytes": 1024
+    }
+  }
+}
