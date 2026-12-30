@@ -537,10 +537,16 @@ mixing them.
 | Field access | `exists(.field)`, `del(.field)` | `exists` reads event field paths. `del` removes top-level fields only; deleting nested paths or local values is unsupported. |
 | Scalar conversion | `to_int(v)`, `to_float(v)`, `to_bool(v)`, `to_string(v)` | `to_int`/`to_float` parse strings and numeric values. `to_bool` accepts `true`/`t`/`yes`/`y`, `false`/`f`/`no`/`n` case-insensitively, and integers. Maps and arrays cannot be converted to scalars. |
 | Type assertions | `int(v)`, `float(v)`, `bool(v)`, `string(v)` | Return the value only when it already has the requested type; otherwise fail. |
-| Type predicates | `is_null(v)`, `is_string(v)`, `is_integer(v)`, `is_float(v)`, `is_boolean(v)` | Return a boolean type test. |
+| Container assertions | `object(v)`, `array(v)` | Return a map/array without copying; otherwise fail. |
+| Type predicates | `is_null(v)`, `is_string(v)`, `is_integer(v)`, `is_float(v)`, `is_boolean(v)`, `is_object(v)`, `is_array(v)`, `is_nullish(v)`, `is_empty(v)` | Return a boolean type/content test. `is_nullish` follows Vector's null, empty/whitespace string, and `"-"` rules. `is_empty` accepts strings, maps, and arrays. |
 | Case conversion | `downcase(v)`, `upcase(v)` | ASCII case conversion; requires a string. |
 | String search | `contains(v, s)`, `starts_with(v, s)`, `ends_with(v, s)` | Requires strings. Optional `case_sensitive: false` uses ASCII case folding. |
-| String length | `length(v)`, `strlen(v)` | String byte length and UTF-8 code-point length. Unlike current Vector, these functions do not count map or array elements. |
+| String utilities | `strip_whitespace(v)`, `slice(v, start, end)`, `truncate(v, limit, suffix)` | `strip_whitespace` returns a view when possible. `slice` is byte-indexed and currently supports strings only. `truncate` counts UTF-8 code points and may append a suffix. |
+| String search/index | `find(v, pattern, from)` | String pattern only; returns a byte offset or `null`. Regex patterns are not implemented. |
+| Collection utilities | `length(v)`, `get(v, path)`, `includes(v, item)` | `length` supports strings, maps, and arrays. `get` requires a parsed array of string/integer path segments and returns `null` for a missing path. `includes` supports parsed arrays and compares values with the subset's equality rules. |
+| String length | `strlen(v)` | UTF-8 code-point length for strings. |
+| Numeric functions | `abs(v)`, `ceil(v, precision)`, `floor(v, precision)`, `round(v, precision)`, `mod(v, modulus)` | Numeric values only. Rounding precision is limited to `[-308, 308]`; `mod` rejects zero and integer overflow. |
+| Integer parsing | `parse_int(v, base)` | Parses strings in bases 2–36. Without `base`, supports `0b`, `0o`, `0x`, leading-zero octal, and decimal forms. |
 | JSON parsing | `parse_json(v)` | Parses a string into a scalar, map, or array. This subset supports only the `value` argument; Vector's optional `max_depth` and `lossy` parameters are not implemented. |
 | Key-value parsing | `parse_key_value(v, key_value_delimiter, field_delimiter, whitespace, accept_standalone_key)` | Logfmt-style parsing. Defaults are `"="`, `" "`, `"lenient"`, and `true`. Values remain strings; duplicate values become arrays; standalone keys become `true`. |
 
@@ -592,8 +598,8 @@ function table above is exhaustive.
 
 | Vector feature family | Examples not supported here |
 |---|---|
-| Array/object construction and manipulation | Array literals, `append`, `push`, `pop`, `range`, `zip`, `get`, `set`, `keys`, `values`, `merge()` function, `flatten`, `unflatten`, `unique`, `sort`, `compact`, `map_keys`, `map_values` |
-| String manipulation | `split`, `join`, `replace`, `slice`, `strip_whitespace`, truncation helpers, formatting helpers, regular expressions |
+| Array/object construction and manipulation | Array literals, `append`, `push`, `pop`, `range`, `zip`, `set`, `keys`, `values`, `merge()` function, `flatten`, `unflatten`, `unique`, `sort`, `compact`, `map_keys`, `map_values` |
+| String manipulation | `split`, `join`, `replace`, formatting helpers, regular expressions |
 | Parsing and codecs | `parse_regex`, `parse_grok`, `parse_csv`, `parse_syslog`, `parse_url`, `parse_xml`, `parse_duration`, `parse_size`, `parse_timestamp`, `parse_nginx_log`, `parse_apache_log`, and other parsers not listed above |
 | Time and numeric libraries | Timestamp construction/formatting, `now`, date arithmetic, advanced math and statistics functions |
 | Encoding, hashing, and cryptography | Base16/base64 codecs, URL codecs, JSON encoding helpers, hashes, encryption, compression, and related codec functions |

@@ -354,6 +354,12 @@ struct MsgPackWalker {
         return true;
     }
 
+    static bool containerLength(std::string_view raw, bool map,
+        size_t& count) {
+        size_t offset = 0;
+        return readContainerHeader(raw, offset, map, count);
+    }
+
     template <typename Visitor>
     static bool forEachMap(std::string_view raw, Visitor&& visitor) {
         size_t offset = 0;

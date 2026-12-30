@@ -460,6 +460,75 @@ void test_object_merge() {
 	}
 }
 
+void test_first_batch_functions() {
+	Record record;
+	record.text("text", "  foobar  ")
+		.text("json_value", R"({"name":"api","nested":{"value":7}})")
+		.text("array_value", "[1,2,3]")
+		.text("path_value", R"(["nested","value"])")
+		.text("empty_value", "[]")
+		.text("blank", " \n ");
+	Vrl::Arena arena;
+	auto frame = record.frame;
+	const auto source =
+		".parsed = parse_json!(.json_value)\n"
+		".array = parse_json!(.array_value)\n"
+		"path = parse_json!(.path_value)\n"
+		"obj = object!(.parsed)\n"
+		"arr = array!(.array)\n"
+		".trimmed = strip_whitespace!(.text)\n"
+		".sliced = slice!(.text, 2, 5)\n"
+		".truncated = truncate!(.text, 4, \"...\")\n"
+		".map_length = length(obj)\n"
+		".array_length = length(arr)\n"
+		".is_obj = is_object(obj)\n"
+		".is_arr = is_array(arr)\n"
+		".is_nullish = is_nullish(.blank)\n"
+		".is_empty = is_empty(parse_json!(.empty_value))\n"
+		".got = get!(obj, path)\n"
+		".included = includes!(arr, 2)\n"
+		".position = find!(.text, \"bar\")\n"
+		".absolute = abs(-4)\n"
+		".ceiled = ceil!(4.345, 2)\n"
+		".floored = floor!(4.345, 2)\n"
+		".rounded = round!(4.345, 2)\n"
+		".remainder = mod!(5, 2)\n"
+		".parsed_int = parse_int!(\"0x2a\")";
+	CHECK(remap(source, frame, arena) == Vrl::Outcome::Ok);
+	CHECK(is_text(frame, "trimmed", "foobar"));
+	CHECK(is_text(frame, "sliced", "foo"));
+	CHECK(is_text(frame, "truncated", "  fo..."));
+	CHECK(is_integer(frame, "map_length", 2));
+	CHECK(is_integer(frame, "array_length", 3));
+	auto* is_obj = field(frame, "is_obj");
+	auto* is_arr = field(frame, "is_arr");
+	auto* is_nullish = field(frame, "is_nullish");
+	auto* is_empty = field(frame, "is_empty");
+	auto check_true = [](const MsgPackElement* value) {
+		return value && value->type == MsgPackType::Boolean &&
+			!value->val.empty() && value->val[0] != 0;
+	};
+	CHECK(check_true(is_obj));
+	CHECK(check_true(is_arr));
+	CHECK(check_true(is_nullish));
+	CHECK(check_true(is_empty));
+	CHECK(is_integer(frame, "got", 7));
+	CHECK(check_true(field(frame, "included")));
+	CHECK(is_integer(frame, "position", 5));
+	CHECK(is_integer(frame, "absolute", 4));
+	auto* ceiled = field(frame, "ceiled");
+	auto* floored = field(frame, "floored");
+	auto* rounded = field(frame, "rounded");
+	CHECK(ceiled && ceiled->type == MsgPackType::Float &&
+		ceiled->as_float() == 4.35);
+	CHECK(floored && floored->type == MsgPackType::Float &&
+		floored->as_float() == 4.34);
+	CHECK(rounded && rounded->type == MsgPackType::Float &&
+		rounded->as_float() == 4.35);
+	CHECK(is_integer(frame, "remainder", 1));
+	CHECK(is_integer(frame, "parsed_int", 42));
+}
+
 void test_remap() {
 	Vrl::Arena arena;
 	{
@@ -685,6 +754,7 @@ int main() {
 	test_declarative_conditions();
 	test_parsing_functions();
 	test_object_merge();
+	test_first_batch_functions();
 	test_remap();
 	test_sample();
 	test_throttle();

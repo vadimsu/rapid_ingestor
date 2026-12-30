@@ -249,6 +249,91 @@ bool containsFold(std::string_view haystack, std::string_view needle) noexcept {
 	return false;
 }
 
+bool decodeUtf8(std::string_view text, size_t offset, uint32_t& codepoint,
+	size_t& width) noexcept {
+	if (offset >= text.size()) {
+		return false;
+	}
+	const auto first = static_cast<unsigned char>(text[offset]);
+	if (first < 0x80) {
+		codepoint = first;
+		width = 1;
+		return true;
+	}
+	if (first >= 0xc2 && first <= 0xdf) {
+		width = 2;
+		codepoint = first & 0x1f;
+	} else if (first >= 0xe0 && first <= 0xef) {
+		width = 3;
+		codepoint = first & 0x0f;
+	} else if (first >= 0xf0 && first <= 0xf4) {
+		width = 4;
+		codepoint = first & 0x07;
+	} else {
+		codepoint = first;
+		width = 1;
+		return true;
+	}
+	if (offset + width > text.size()) {
+		codepoint = first;
+		width = 1;
+		return true;
+	}
+	for (size_t i = 1; i < width; ++i) {
+		const auto next = static_cast<unsigned char>(text[offset + i]);
+		if ((next & 0xc0) != 0x80) {
+			codepoint = first;
+			width = 1;
+			return true;
+		}
+		codepoint = (codepoint << 6) | (next & 0x3f);
+	}
+	if ((width == 2 && codepoint < 0x80) ||
+		(width == 3 && codepoint < 0x800) ||
+		(width == 4 && codepoint < 0x10000) ||
+		codepoint > 0x10ffff ||
+		(codepoint >= 0xd800 && codepoint <= 0xdfff)) {
+		codepoint = first;
+		width = 1;
+	}
+	return true;
+}
+
+bool unicodeWhitespace(uint32_t codepoint) noexcept {
+	return codepoint == 0x09 || codepoint == 0x0a ||
+		codepoint == 0x0b || codepoint == 0x0c ||
+		codepoint == 0x0d || codepoint == 0x20 ||
+		codepoint == 0x85 || codepoint == 0xa0 ||
+		codepoint == 0x1680 ||
+		(codepoint >= 0x2000 && codepoint <= 0x200a) ||
+		codepoint == 0x2028 || codepoint == 0x2029 ||
+		codepoint == 0x202f || codepoint == 0x205f ||
+		codepoint == 0x3000;
+}
+
+size_t utf8Length(std::string_view text) noexcept {
+	size_t count = 0;
+	for (size_t offset = 0; offset < text.size(); ++count) {
+		uint32_t codepoint = 0;
+		size_t width = 1;
+		decodeUtf8(text, offset, codepoint, width);
+		offset += width;
+	}
+	return count;
+}
+
+size_t utf8PrefixBytes(std::string_view text, size_t characters) noexcept {
+	size_t offset = 0;
+	while (offset < text.size() && characters != 0) {
+		uint32_t codepoint = 0;
+		size_t width = 1;
+		decodeUtf8(text, offset, codepoint, width);
+		offset += width;
+		--characters;
+	}
+	return offset;
+}
+
 bool parseInteger(std::string_view text, int64_t& out) noexcept {
 	if (!text.empty() && text.front() == '+') {
 		text.remove_prefix(1);
@@ -619,7 +704,10 @@ enum class Fn : uint8_t {
 	IsNull, IsString, IsInteger, IsFloat, IsBoolean,
 	Downcase, Upcase,
 	Contains, StartsWith, EndsWith,
-	Length, Strlen,
+	Length, Strlen, StripWhitespace, Slice, Truncate,
+	IsArray, IsObject, IsNullish, IsEmpty, Object, Array,
+	Get, Includes, Find,
+	Abs, Ceil, Floor, Round, Mod, ParseInt,
 	ParseJson, ParseKeyValue,
 };
 
@@ -660,6 +748,29 @@ constexpr FunctionDef FUNCTIONS[] = {
 		{"value", "substring", "case_sensitive"}, StaticType::Boolean},
 	{"length", Fn::Length, 1, 1, {"value"}, StaticType::Other},
 	{"strlen", Fn::Strlen, 1, 1, {"value"}, StaticType::Other},
+	{"strip_whitespace", Fn::StripWhitespace, 1, 1,
+		{"value"}, StaticType::Other},
+	{"slice", Fn::Slice, 2, 3,
+		{"value", "start", "end"}, StaticType::Other},
+	{"truncate", Fn::Truncate, 2, 3,
+		{"value", "limit", "suffix"}, StaticType::Other},
+	{"is_array", Fn::IsArray, 1, 1, {"value"}, StaticType::Boolean},
+	{"is_object", Fn::IsObject, 1, 1, {"value"}, StaticType::Boolean},
+	{"is_nullish", Fn::IsNullish, 1, 1, {"value"}, StaticType::Boolean},
+	{"is_empty", Fn::IsEmpty, 1, 1, {"value"}, StaticType::Boolean},
+	{"object", Fn::Object, 1, 1, {"value"}, StaticType::Other},
+	{"array", Fn::Array, 1, 1, {"value"}, StaticType::Other},
+	{"get", Fn::Get, 2, 2, {"value", "path"}, StaticType::Other},
+	{"includes", Fn::Includes, 2, 2, {"value", "item"}, StaticType::Boolean},
+	{"find", Fn::Find, 2, 3,
+		{"value", "pattern", "from"}, StaticType::Other},
+	{"abs", Fn::Abs, 1, 1, {"value"}, StaticType::Other},
+	{"ceil", Fn::Ceil, 1, 2, {"value", "precision"}, StaticType::Other},
+	{"floor", Fn::Floor, 1, 2, {"value", "precision"}, StaticType::Other},
+	{"round", Fn::Round, 1, 2, {"value", "precision"}, StaticType::Other},
+	{"mod", Fn::Mod, 2, 2, {"value", "modulus"}, StaticType::Other},
+	{"parse_int", Fn::ParseInt, 1, 2,
+		{"value", "base"}, StaticType::Other},
 	{"parse_json", Fn::ParseJson, 1, 1, {"value"}, StaticType::Other},
 	{"parse_key_value", Fn::ParseKeyValue, 1, 5,
 		{"value", "key_value_delimiter", "field_delimiter", "whitespace",
@@ -2876,6 +2987,347 @@ private:
 		}
 	}
 
+	Outcome stripWhitespace(const Value& value, Value& out) {
+		if (value.kind != Kind::Bytes) {
+			return fail("strip_whitespace: expected a string");
+		}
+		size_t first = 0;
+		size_t last = 0;
+		for (size_t offset = 0; offset < value.bytes.size();) {
+			uint32_t codepoint = 0;
+			size_t width = 1;
+			decodeUtf8(value.bytes, offset, codepoint, width);
+			offset += width;
+			if (!unicodeWhitespace(codepoint)) {
+				if (first == 0 && offset != width) {
+					first = offset - width;
+				} else if (last == 0) {
+					first = offset - width;
+				}
+				last = offset;
+			}
+		}
+		if (last == 0) {
+			out = Value::ofBytes({});
+			return Outcome::Ok;
+		}
+		while (first < last) {
+			uint32_t codepoint = 0;
+			size_t width = 1;
+			decodeUtf8(value.bytes, first, codepoint, width);
+			if (!unicodeWhitespace(codepoint)) {
+				break;
+			}
+			first += width;
+		}
+		out = Value::ofBytes(value.bytes.substr(first, last - first));
+		return Outcome::Ok;
+	}
+
+	Outcome stringSlice(const Value& value, const Value& start_value,
+		const Value& end_value, bool has_end, Value& out) {
+		if (value.kind != Kind::Bytes ||
+			start_value.kind != Kind::Integer ||
+			(has_end && end_value.kind != Kind::Integer)) {
+			return fail("slice: expected a string and integer indexes");
+		}
+		const int64_t length = static_cast<int64_t>(value.bytes.size());
+		int64_t start = start_value.integer;
+		if (start < 0) {
+			start += length;
+		}
+		if (start < 0 || start > length) {
+			return fail("slice: start is outside the string");
+		}
+		int64_t end = has_end ? end_value.integer : length;
+		if (end < 0) {
+			end += length;
+		}
+		if (end < start) {
+			return fail("slice: end is before start");
+		}
+		end = std::min(end, length);
+		out = Value::ofBytes(value.bytes.substr(
+			static_cast<size_t>(start),
+			static_cast<size_t>(end - start)));
+		return Outcome::Ok;
+	}
+
+	Outcome truncateString(const Value& value, const Value& limit_value,
+		const Value& suffix, Value& out) {
+		if (value.kind != Kind::Bytes ||
+			limit_value.kind != Kind::Integer ||
+			suffix.kind != Kind::Bytes) {
+			return fail("truncate: expected string, integer, and string");
+		}
+		const size_t limit = limit_value.integer <= 0
+			? 0 : static_cast<size_t>(limit_value.integer);
+		const size_t prefix = utf8PrefixBytes(value.bytes, limit);
+		if (prefix == value.bytes.size()) {
+			out = value;
+			return Outcome::Ok;
+		}
+		if (suffix.bytes.empty()) {
+			out = Value::ofBytes(value.bytes.substr(0, prefix));
+			return Outcome::Ok;
+		}
+		char* result = _arena.allocate(prefix + suffix.bytes.size());
+		std::memcpy(result, value.bytes.data(), prefix);
+		std::memcpy(result + prefix, suffix.bytes.data(), suffix.bytes.size());
+		out = Value::ofBytes(std::string_view(
+			result, prefix + suffix.bytes.size()));
+		return Outcome::Ok;
+	}
+
+	bool containerCount(const Value& value, bool map, size_t& count) {
+		return value.kind == Kind::Opaque &&
+			value.opaque == (map ? MsgPackType::Map : MsgPackType::Array) &&
+			MsgPackWalker::containerLength(value.bytes, map, count);
+	}
+
+	Outcome lengthValue(const Value& value, Value& out) {
+		if (value.kind == Kind::Bytes) {
+			out = Value::ofInteger(static_cast<int64_t>(value.bytes.size()));
+			return Outcome::Ok;
+		}
+		size_t count = 0;
+		if (containerCount(value, true, count) ||
+			containerCount(value, false, count)) {
+			out = Value::ofInteger(static_cast<int64_t>(count));
+			return Outcome::Ok;
+		}
+		return fail("length: expected a string, map, or array");
+	}
+
+	Outcome isEmptyValue(const Value& value, Value& out) {
+		if (value.kind == Kind::Bytes) {
+			out = Value::ofBoolean(value.bytes.empty());
+			return Outcome::Ok;
+		}
+		size_t count = 0;
+		if (containerCount(value, true, count) ||
+			containerCount(value, false, count)) {
+			out = Value::ofBoolean(count == 0);
+			return Outcome::Ok;
+		}
+		return fail("is_empty: expected a string, map, or array");
+	}
+
+	Outcome dynamicGet(const Value& value, const Value& path, Value& out) {
+		if (path.kind != Kind::Opaque ||
+			path.opaque != MsgPackType::Array) {
+			return fail("get: path must be an array");
+		}
+		Value current = value;
+		bool missing = false;
+		bool valid = true;
+		const bool walked = MsgPackWalker::forEachArray(path.bytes,
+			[&](const MsgPackElement& segment) {
+				if (missing) {
+					return;
+				}
+				Value next;
+				if (segment.type == MsgPackType::String) {
+					if (current.kind != Kind::Opaque ||
+						current.opaque != MsgPackType::Map) {
+						missing = true;
+						return;
+					}
+					MsgPackElement child;
+					if (!MsgPackWalker::findMapValue(
+						current.bytes, segment.val, child)) {
+						missing = true;
+						return;
+					}
+					readElement(child, next);
+				} else if (segment.type == MsgPackType::Integer) {
+					if (current.kind != Kind::Opaque ||
+						current.opaque != MsgPackType::Array) {
+						missing = true;
+						return;
+					}
+					size_t count = 0;
+					if (!MsgPackWalker::containerLength(
+						current.bytes, false, count)) {
+						missing = true;
+						return;
+					}
+					int64_t index = segment.as_int();
+					size_t position = 0;
+					if (index < 0) {
+						const uint64_t magnitude =
+							static_cast<uint64_t>(-(index + 1)) + 1;
+						if (magnitude > count) {
+							missing = true;
+							return;
+						}
+						position = count - static_cast<size_t>(magnitude);
+					} else {
+						position = static_cast<uint64_t>(index);
+						if (position >= count) {
+							missing = true;
+							return;
+						}
+					}
+					MsgPackElement child;
+					if (!MsgPackWalker::findArrayValue(
+						current.bytes, position, child)) {
+						missing = true;
+						return;
+					}
+					readElement(child, next);
+				} else {
+					valid = false;
+					return;
+				}
+				current = next;
+			});
+		if (!walked) {
+			return fail("get: path is not a valid array");
+		}
+		if (!valid) {
+			return fail("get: path segments must be strings or integers");
+		}
+		out = missing ? Value() : current;
+		return Outcome::Ok;
+	}
+
+	Outcome includesValue(const Value& value, const Value& item, Value& out) {
+		if (value.kind != Kind::Opaque ||
+			value.opaque != MsgPackType::Array) {
+			return fail("includes: expected an array");
+		}
+		bool included = false;
+		const bool valid = MsgPackWalker::forEachArray(value.bytes,
+			[&](const MsgPackElement& element) {
+				Value candidate;
+				readElement(element, candidate);
+				included = included || looseEquals(candidate, item);
+			});
+		if (!valid) {
+			return fail("includes: invalid array");
+		}
+		out = Value::ofBoolean(included);
+		return Outcome::Ok;
+	}
+
+	Outcome findString(const Value& value, const Value& pattern,
+		const Value& from, Value& out) {
+		if (value.kind != Kind::Bytes || pattern.kind != Kind::Bytes ||
+			from.kind != Kind::Integer) {
+			return fail("find: expected strings and an integer offset");
+		}
+		if (from.integer < 0) {
+			out.setNull();
+			return Outcome::Ok;
+		}
+		const size_t position = value.bytes.find(
+			pattern.bytes, static_cast<size_t>(from.integer));
+		if (position == std::string_view::npos) {
+			out.setNull();
+		} else {
+			out = Value::ofInteger(static_cast<int64_t>(position));
+		}
+		return Outcome::Ok;
+	}
+
+	Outcome parseIntegerValue(const Value& value, const Value& base,
+		Value& out) {
+		if (value.kind != Kind::Bytes ||
+			(base.kind != Kind::Null && base.kind != Kind::Integer)) {
+			return fail("parse_int: expected a string and optional integer base");
+		}
+		std::string_view text = value.bytes;
+		int base_value = 10;
+		size_t prefix = 0;
+		if (base.kind == Kind::Integer) {
+			if (base.integer < 2 || base.integer > 36) {
+				return fail("parse_int: base must be between 2 and 36");
+			}
+			base_value = static_cast<int>(base.integer);
+		} else if (text.size() >= 2 && text[0] == '0') {
+			if (text[1] == 'b' || text[1] == 'B') {
+				base_value = 2;
+				prefix = 2;
+			} else if (text[1] == 'o' || text[1] == 'O') {
+				base_value = 8;
+				prefix = 2;
+			} else if (text[1] == 'x' || text[1] == 'X') {
+				base_value = 16;
+				prefix = 2;
+			} else {
+				base_value = 8;
+			}
+		}
+		if (text.empty() || prefix >= text.size()) {
+			return fail("parse_int: value is empty");
+		}
+		if (text[prefix] == '+') {
+			++prefix;
+		}
+		int64_t parsed = 0;
+		const char* begin = text.data() + prefix;
+		const char* end = text.data() + text.size();
+		auto [position, error] = std::from_chars(
+			begin, end, parsed, base_value);
+		if (error != std::errc() || position != end) {
+			return fail("parse_int: value is not a valid integer");
+		}
+		out = Value::ofInteger(parsed);
+		return Outcome::Ok;
+	}
+
+	Outcome roundNumber(Fn function, const Value& value,
+		const Value& precision, Value& out) {
+		if (!isNumber(value) ||
+			(precision.kind != Kind::Null &&
+				precision.kind != Kind::Integer)) {
+			return fail("number rounding requires a number and integer precision");
+		}
+		if (value.kind == Kind::Integer) {
+			out = value;
+			return Outcome::Ok;
+		}
+		const int64_t places = precision.kind == Kind::Null
+			? 0 : precision.integer;
+		if (places < -308 || places > 308) {
+			return fail("number rounding precision is outside [-308, 308]");
+		}
+		const double factor = std::pow(10.0, static_cast<double>(places));
+		const double scaled = value.real * factor;
+		double rounded = 0.0;
+		if (function == Fn::Ceil) {
+			rounded = std::ceil(scaled);
+		} else if (function == Fn::Floor) {
+			rounded = std::floor(scaled);
+		} else {
+			rounded = std::round(scaled);
+		}
+		out = Value::ofFloat(rounded / factor);
+		return Outcome::Ok;
+	}
+
+	Outcome modulo(const Value& value, const Value& modulus, Value& out) {
+		if (!isNumber(value) || !isNumber(modulus)) {
+			return fail("mod: expected numeric operands");
+		}
+		if ((modulus.kind == Kind::Integer && modulus.integer == 0) ||
+			(modulus.kind == Kind::Float && modulus.real == 0.0)) {
+			return fail("mod: division by zero");
+		}
+		if (value.kind == Kind::Integer && modulus.kind == Kind::Integer) {
+			if (value.integer == std::numeric_limits<int64_t>::min() &&
+				modulus.integer == -1) {
+				return fail("mod: integer overflow");
+			}
+			out = Value::ofInteger(value.integer % modulus.integer);
+			return Outcome::Ok;
+		}
+		out = Value::ofFloat(std::fmod(
+			asDouble(value), asDouble(modulus)));
+		return Outcome::Ok;
+	}
+
 	__attribute__((noinline))
 	Outcome call(const Node& node, Value& out) {
 		Value arguments[MAX_FUNCTION_ARGS];
@@ -2907,6 +3359,45 @@ private:
 			case Fn::IsBoolean:
 				out = Value::ofBoolean(value.kind == Kind::Boolean);
 				return Outcome::Ok;
+			case Fn::IsArray:
+				out = Value::ofBoolean(value.kind == Kind::Opaque &&
+					value.opaque == MsgPackType::Array);
+				return Outcome::Ok;
+			case Fn::IsObject:
+				out = Value::ofBoolean(value.kind == Kind::Opaque &&
+					value.opaque == MsgPackType::Map);
+				return Outcome::Ok;
+			case Fn::IsNullish: {
+				if (value.kind == Kind::Null) {
+					out = Value::ofBoolean(true);
+					return Outcome::Ok;
+				}
+				if (value.kind != Kind::Bytes) {
+					out = Value::ofBoolean(false);
+					return Outcome::Ok;
+				}
+				Value trimmed;
+				VRL_TRY(stripWhitespace(value, trimmed));
+				out = Value::ofBoolean(
+					trimmed.bytes.empty() || trimmed.bytes == "-");
+				return Outcome::Ok;
+			}
+			case Fn::IsEmpty:
+				return isEmptyValue(value, out);
+			case Fn::Object:
+				if (value.kind != Kind::Opaque ||
+					value.opaque != MsgPackType::Map) {
+					return fail("object: expected a map");
+				}
+				out = value;
+				return Outcome::Ok;
+			case Fn::Array:
+				if (value.kind != Kind::Opaque ||
+					value.opaque != MsgPackType::Array) {
+					return fail("array: expected an array");
+				}
+				out = value;
+				return Outcome::Ok;
 			case Fn::Downcase:
 			case Fn::Upcase:
 				if (value.kind != Kind::Bytes) {
@@ -2936,6 +3427,7 @@ private:
 				return Outcome::Ok;
 			}
 			case Fn::Length:
+				return lengthValue(value, out);
 			case Fn::Strlen: {
 				if (value.kind != Kind::Bytes) {
 					return fail("expected a string");
@@ -2950,6 +3442,54 @@ private:
 				out = Value::ofInteger(static_cast<int64_t>(size));
 				return Outcome::Ok;
 			}
+			case Fn::StripWhitespace:
+				return stripWhitespace(value, out);
+			case Fn::Slice: {
+				const bool has_end = node.count > 2 &&
+					arguments[2].kind != Kind::Null;
+				return stringSlice(value, arguments[1],
+					arguments[2], has_end, out);
+			}
+			case Fn::Truncate: {
+				const Value suffix = node.count > 2 &&
+					arguments[2].kind != Kind::Null
+					? arguments[2] : Value::ofBytes({});
+				return truncateString(value, arguments[1], suffix, out);
+			}
+			case Fn::Get:
+				return dynamicGet(value, arguments[1], out);
+			case Fn::Includes:
+				return includesValue(value, arguments[1], out);
+			case Fn::Find: {
+				const Value from = node.count > 2 &&
+					arguments[2].kind != Kind::Null
+					? arguments[2] : Value::ofInteger(0);
+				return findString(value, arguments[1], from, out);
+			}
+			case Fn::Abs:
+				if (value.kind == Kind::Integer) {
+					if (value.integer == std::numeric_limits<int64_t>::min()) {
+						return fail("abs: integer overflow");
+					}
+					out = Value::ofInteger(
+						value.integer < 0 ? -value.integer : value.integer);
+					return Outcome::Ok;
+				}
+				if (value.kind == Kind::Float) {
+					out = Value::ofFloat(std::fabs(value.real));
+					return Outcome::Ok;
+				}
+				return fail("abs: expected a number");
+			case Fn::Ceil:
+			case Fn::Floor:
+			case Fn::Round:
+				return roundNumber(node.fn, value,
+					node.count > 1 ? arguments[1] : Value(), out);
+			case Fn::Mod:
+				return modulo(value, arguments[1], out);
+			case Fn::ParseInt:
+				return parseIntegerValue(value,
+					node.count > 1 ? arguments[1] : Value(), out);
 			case Fn::ParseJson: {
 				if (value.kind != Kind::Bytes) {
 					return fail("parse_json: expected a string");
