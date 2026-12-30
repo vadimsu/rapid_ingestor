@@ -7,6 +7,12 @@
       "grpc": {
         "address": "127.0.0.1:4317"
       }
+    },
+    "forward_in": {
+      "type": "fluent_forward",
+      "tcp": {
+        "address": "127.0.0.1:24224"
+      }
     }
   },
   "transforms": {
@@ -59,6 +65,25 @@
           { "field": "environment", "equals": "test" },
           { "field": "metric_name", "exists": true }
         ]
+      }
+    },
+    "batch_features": {
+      "type": "remap",
+      "inputs": ["production_metrics"],
+      "source": "payload = parse_json!(.payload)\nmetric = payload.scopeMetrics[0].metrics[0]\n.name = metric.name\n.value = metric.gauge.dataPoints[0].asDouble ?? metric.gauge.dataPoints[0].asInt\n.parts = split!(.name, \".\")\n.roundtrip = join!(.parts, \".\")\n.replaced = replace!(.name, \".\", \"_\")\n.prefix = slice!(.name, 0, 5)\n.truncated = truncate!(.name, 8, \"...\")\n.attributes = {\"name\": .name, \"value\": .value, \"empty\": \"\"}\n.attributes.nested.value = .value\n.attribute_keys = keys(.attributes)\n.attribute_values = values(.attributes)\n.pushed = push!(.parts, \"tail\")\n.appended = append!(.parts, [\"tail\"])\n.compacted = compact!([null, \"\", .name, []])\n.flattened = flatten!({\"metric\": {\"name\": .name}})\n.merged = merge!(.attributes, {\"source\": \"test\"})\n.merged_source = .merged.source\n.json = encode_json!(.merged)\n.found = find!(.name, \".\")\n.included = includes!(.pushed, \"tail\")\n.is_metric = is_object(.attributes)\n.is_array = is_array(.parts)\n.is_nonempty = is_empty(.parts)\n.part_count = length(.parts)\n.parsed_number, .parse_error = parse_int!(\"0x2a\")\n.message = .roundtrip + \" \" + to_string(.value)\ndel(.payload)\ndel(.\"service.name\")\ndel(.environment)\ndel(.metric_name)\ndel(.name)\ndel(.value)\ndel(.parts)\ndel(.attributes)\ndel(.pushed)\ndel(.appended)\ndel(.merged)"
+    },
+    "forward_status": {
+      "type": "route",
+      "inputs": ["forward_in"],
+      "routes": {
+        "ok": {
+          "field": "status",
+          "equals": "ok"
+        },
+        "error": {
+          "field": "status",
+          "equals": "error"
+        }
       }
     }
   },
@@ -120,6 +145,46 @@
         { "source": "environment", "target_column": "environment", "type": "string" },
         { "source": "metric_name", "target_column": "metric_name", "type": "string" }
       ],
+      "max_batch_bytes": 1024
+    },
+    "feature_metrics": {
+      "type": "clickhouse",
+      "inputs": ["batch_features"],
+      "table": "transforms_test_feature_metrics",
+      "mode": "raw_text",
+      "columns": [
+        { "source": "message", "target_column": "message", "type": "string" },
+        { "source": "roundtrip", "target_column": "roundtrip", "type": "string" },
+        { "source": "replaced", "target_column": "replaced", "type": "string" },
+        { "source": "prefix", "target_column": "prefix", "type": "string" },
+        { "source": "truncated", "target_column": "truncated", "type": "string" },
+        { "source": "json", "target_column": "json", "type": "string" },
+        { "source": "compacted", "target_column": "compact", "type": "string", "encoding": "json" },
+        { "source": "flattened", "target_column": "flattened", "type": "string", "encoding": "json" },
+        { "source": "merged_source", "target_column": "merged_source", "type": "string" },
+        { "source": "found", "target_column": "found", "type": "int64" },
+        { "source": "part_count", "target_column": "part_count", "type": "int64" },
+        { "source": "parsed_number", "target_column": "parsed_number", "type": "int64" },
+        { "source": "parse_error", "target_column": "parse_error", "type": "string" },
+        { "source": "included", "target_column": "included", "type": "bool" },
+        { "source": "is_metric", "target_column": "is_metric", "type": "bool" },
+        { "source": "is_array", "target_column": "is_array", "type": "bool" },
+        { "source": "is_nonempty", "target_column": "is_nonempty", "type": "bool" }
+      ],
+      "max_batch_bytes": 1024
+    },
+    "forward_ok": {
+      "type": "clickhouse",
+      "inputs": ["forward_status.ok"],
+      "table": "transforms_test_forward_ok",
+      "mode": "raw_text",
+      "max_batch_bytes": 1024
+    },
+    "forward_error": {
+      "type": "clickhouse",
+      "inputs": ["forward_status.error"],
+      "table": "transforms_test_forward_error",
+      "mode": "raw_text",
       "max_batch_bytes": 1024
     }
   }

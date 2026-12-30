@@ -24,6 +24,7 @@ DEFAULT_GENERATOR = (
     if (ROOT / "otel_traffic_gen/bin/otel_traffic_gen").exists()
     else ROOT / "build/bin/otel_traffic_gen"
 )
+DEFAULT_FORWARD_GENERATOR = ROOT / "forward_traffic_gen/bin/forward_traffic_gen"
 SEASTAR_OPTIONS = [
     "--smp", "1",
     "--memory", "256M",
@@ -36,6 +37,9 @@ SINK_NAMES = (
     "rejected_logs",
     "traces",
     "metrics",
+    "feature_metrics",
+    "forward_ok",
+    "forward_error",
 )
 
 
@@ -182,6 +186,66 @@ def table_counts(
     return counts
 
 
+def assert_feature_row(
+    database: str,
+    table: str,
+    *,
+    host: str,
+    port: int,
+    user: str,
+    password: str,
+    verbose: bool = False,
+) -> None:
+    columns = (
+        "message, roundtrip, replaced, prefix, truncated, json, compact, "
+        "flattened, merged_source, found, part_count, parsed_number, "
+        "parse_error, included, is_metric, is_array, is_nonempty"
+    )
+    query = (
+        f"SELECT {columns} FROM {table_reference(database, table)} "
+        "LIMIT 1 FORMAT TSV"
+    )
+    output = clickhouse(
+        ["--query", query],
+        host=host,
+        port=port,
+        user=user,
+        password=password,
+        verbose=verbose,
+    )
+    rows = [line for line in output.splitlines() if line]
+    if len(rows) != 1:
+        raise RuntimeError(
+            f"expected one batch-feature row in {database}.{table}, "
+            f"got {len(rows)}"
+        )
+    actual = rows[0].split("\t")
+    expected = [
+        "rapid_ingestor.traffic 1",
+        "rapid_ingestor.traffic",
+        "rapid_ingestor_traffic",
+        "rapid",
+        "rapid_in...",
+        '{"empty":"","name":"rapid_ingestor.traffic","nested":{"value":1},'
+        '"source":"test","value":1}',
+        '["rapid_ingestor.traffic"]',
+        '{"metric.name":"rapid_ingestor.traffic"}',
+        "test",
+        "14",
+        "2",
+        "42",
+        "null",
+        "1",
+        "1",
+        "1",
+        "0",
+    ]
+    if actual != expected:
+        raise RuntimeError(
+            f"unexpected batch-feature row: expected={expected}, actual={actual}"
+        )
+
+
 def wait_for_tables(
     database: str,
     tables: dict[str, str],
@@ -252,6 +316,7 @@ def write_runtime_config(
     output_path: Path,
     *,
     listener_port: int,
+    forward_listener_port: int,
     table_prefix: str,
     clickhouse_host: str,
     clickhouse_port: int,
@@ -261,12 +326,22 @@ def write_runtime_config(
 ) -> tuple[dict, dict[str, str]]:
     config = json.loads(template_path.read_text())
     sources = config.get("sources")
-    if not isinstance(sources, dict) or set(sources) != {"otlp_in"}:
-        raise ValueError("transforms test configuration must have one 'otlp_in' source")
+    if not isinstance(sources, dict) or set(sources) != {
+        "otlp_in", "forward_in",
+    }:
+        raise ValueError(
+            "transforms test configuration must have 'otlp_in' and 'forward_in' sources"
+        )
     try:
         sources["otlp_in"]["grpc"]["address"] = f"127.0.0.1:{listener_port}"
     except (KeyError, TypeError):
         raise ValueError("otlp_in must define grpc.address") from None
+    try:
+        sources["forward_in"]["tcp"]["address"] = (
+            f"127.0.0.1:{forward_listener_port}"
+        )
+    except (KeyError, TypeError):
+        raise ValueError("forward_in must define tcp.address") from None
 
     sinks = config.get("sinks")
     if not isinstance(sinks, dict) or set(sinks) != set(SINK_NAMES):
@@ -331,6 +406,49 @@ def run_generator(
         )
 
 
+def run_forward_generator(
+    generator: Path,
+    *,
+    port: int,
+    batches: int,
+    entries_per_batch: int,
+    timeout: int,
+    verbose: bool,
+) -> None:
+    command = [
+        str(generator),
+        "--host", "127.0.0.1",
+        "--port", str(port),
+        "--entries-per-batch", str(entries_per_batch),
+        "--status-values", "error,ok",
+        "--fields", "1",
+        "--field-size", "4",
+        "--connections", "1",
+        "--batches", str(batches),
+        *SEASTAR_OPTIONS,
+    ]
+    try:
+        output = command_output(command, timeout=timeout, verbose=verbose)
+    except subprocess.CalledProcessError as error:
+        raise RuntimeError(
+            f"forward generator failed with exit code {error.returncode}\n"
+            f"{error.stdout or ''}"
+        ) from error
+    matches = re.findall(r"final: messages=(\d+) batches=(\d+)", output)
+    if not matches:
+        raise RuntimeError(
+            f"forward generator produced no final statistics\n{output}"
+        )
+    messages, sent_batches = map(int, matches[-1])
+    expected_messages = batches * entries_per_batch
+    if sent_batches != batches or messages != expected_messages:
+        raise RuntimeError(
+            "forward generator did not send the expected load: "
+            f"expected messages={expected_messages}, batches={batches}; "
+            f"actual messages={messages}, batches={sent_batches}\n{output}"
+        )
+
+
 def wait_for_expected_counts(
     database: str,
     tables: dict[str, str],
@@ -390,6 +508,9 @@ def main() -> None:
     parser.add_argument("--collector", type=Path, default=DEFAULT_COLLECTOR)
     parser.add_argument("--generator", type=Path, default=DEFAULT_GENERATOR)
     parser.add_argument(
+        "--forward-generator", type=Path, default=DEFAULT_FORWARD_GENERATOR,
+    )
+    parser.add_argument(
         "--batches",
         type=int,
         default=10,
@@ -400,6 +521,12 @@ def main() -> None:
         type=int,
         default=0,
         help="OTLP listener port; 0 chooses a free local port",
+    )
+    parser.add_argument(
+        "--forward-port",
+        type=int,
+        default=0,
+        help="Forward listener port; 0 chooses a free local port",
     )
     parser.add_argument(
         "--timeout",
@@ -428,9 +555,13 @@ def main() -> None:
         parser.error("--batches must be greater than zero")
     if args.port < 0 or args.port > 65535:
         parser.error("--port must be between 0 and 65535")
+    if args.forward_port < 0 or args.forward_port > 65535:
+        parser.error("--forward-port must be between 0 and 65535")
     if args.timeout <= 0:
         parser.error("--timeout must be greater than zero")
-    for executable in (args.config, args.collector, args.generator):
+    for executable in (
+        args.config, args.collector, args.generator, args.forward_generator,
+    ):
         if not executable.exists():
             raise SystemExit(f"missing path: {executable}")
     if not shutil.which("clickhouse-client"):
@@ -442,6 +573,9 @@ def main() -> None:
     clickhouse_user = os.environ.get("CLICKHOUSE_USER", "default")
     clickhouse_password = os.environ.get("CLICKHOUSE_PASSWORD", "default")
     listener_port = args.port or free_port()
+    forward_listener_port = args.forward_port or free_port()
+    if listener_port == forward_listener_port:
+        raise SystemExit("OTLP and Forward listener ports must be different")
     table_prefix = (
         f"rapid_ingestor_transforms_{os.getpid()}_{uuid.uuid4().hex[:8]}"
     )
@@ -453,6 +587,7 @@ def main() -> None:
             args.config,
             runtime_config,
             listener_port=listener_port,
+            forward_listener_port=forward_listener_port,
             table_prefix=table_prefix,
             clickhouse_host=clickhouse_host,
             clickhouse_port=clickhouse_port,
@@ -488,7 +623,10 @@ def main() -> None:
                     text=True,
                     start_new_session=True,
                 )
-                wait_for_port(args.port or listener_port, collector, log_path, args.timeout)
+                wait_for_port(listener_port, collector, log_path, args.timeout)
+                wait_for_port(
+                    forward_listener_port, collector, log_path, args.timeout,
+                )
                 wait_for_tables(
                     clickhouse_database,
                     tables,
@@ -528,6 +666,20 @@ def main() -> None:
                         timeout=args.timeout,
                         verbose=args.verbose,
                     )
+                forward_entries_per_batch = 2
+                print(
+                    f"sending {args.batches} Forward batches "
+                    f"({forward_entries_per_batch} entries each)",
+                    flush=True,
+                )
+                run_forward_generator(
+                    args.forward_generator,
+                    port=forward_listener_port,
+                    batches=args.batches,
+                    entries_per_batch=forward_entries_per_batch,
+                    timeout=args.timeout,
+                    verbose=args.verbose,
+                )
 
                 throttle = json.loads(args.config.read_text())["transforms"][
                     "limit_routine_logs"
@@ -542,6 +694,13 @@ def main() -> None:
                     "traces": args.batches,
                     # One metric record is emitted per generator batch.
                     "metrics": args.batches,
+                    # The metrics fixture sends one transformed row to this
+                    # feature sink for every metric batch.
+                    "feature_metrics": args.batches,
+                    # Forward batches alternate error,ok and contain two
+                    # entries, so each route receives one row per batch.
+                    "forward_ok": args.batches,
+                    "forward_error": args.batches,
                 }
                 print(f"expected rows: {expected}", flush=True)
                 counts = wait_for_expected_counts(
@@ -575,6 +734,15 @@ def main() -> None:
                         f"ClickHouse row counts changed after drain: "
                         f"expected={expected}, actual={final_counts}"
                     )
+                assert_feature_row(
+                    clickhouse_database,
+                    tables["feature_metrics"],
+                    host=clickhouse_host,
+                    port=clickhouse_port,
+                    user=clickhouse_user,
+                    password=clickhouse_password,
+                    verbose=args.verbose,
+                )
                 print(f"actual rows: {final_counts}", flush=True)
         finally:
             stop_collector(collector)
