@@ -1,6 +1,8 @@
 #include <iostream>
 #include <memory>
 #include <stdexcept>
+#include <string>
+#include <unordered_map>
 
 #include "seastar/core/app-template.hh"
 #include "src/rapid_ingestor_listener.hh"
@@ -9,11 +11,12 @@ namespace {
 
 struct MemoryState {
 	size_t received = 0;
+	int64_t last_n = -1;
+	std::string sample_rate;
 };
 
-struct FilterState {
-	RapidIngestor::PipelineStringFilter predicate;
-};
+// Memory sinks by component id, for per-sink assertions.
+std::unordered_map<std::string, MemoryState*> memory_states;
 
 std::string plugin_config_field;
 
@@ -23,8 +26,14 @@ struct PluginState {
 };
 
 void memory_process(RapidIngestor::PipelineExecutionPlan&, size_t, void* raw,
-	std::string_view, const RapidIngestor::StackLogFrame&) {
-	++static_cast<MemoryState*>(raw)->received;
+	std::string_view, const RapidIngestor::StackLogFrame& frame) {
+	auto* state = static_cast<MemoryState*>(raw);
+	++state->received;
+	auto n = frame.find("n");
+	state->last_n = n && n->type == RapidIngestor::MsgPackType::Integer
+		? n->as_int() : -1;
+	auto rate = frame.find("sample_rate");
+	state->sample_rate = rate ? std::string(rate->val) : std::string();
 }
 
 void source_process(RapidIngestor::PipelineExecutionPlan& plan, size_t node,
@@ -32,16 +41,11 @@ void source_process(RapidIngestor::PipelineExecutionPlan& plan, size_t node,
 	plan.emit(node, tag, frame);
 }
 
-void filter_process(RapidIngestor::PipelineExecutionPlan& plan, size_t node,
-	void* raw, std::string_view tag, const RapidIngestor::StackLogFrame& frame) {
-	if (static_cast<const FilterState*>(raw)->predicate.matches(frame)) {
-		plan.emit(node, tag, frame);
-	}
-}
-
 RapidIngestor::PipelineComponentRegistry::Instance memory_factory(
-	const RapidIngestor::PipelineComponent&, const RapidIngestor::Sink*) {
+	const RapidIngestor::PipelineComponent& component,
+	const RapidIngestor::Sink*) {
 	auto* state = new MemoryState;
+	memory_states[std::string(std::string_view(component.id))] = state;
 	std::shared_ptr<void> owner(state, [](void* raw) {
 		delete static_cast<MemoryState*>(raw);
 	});
@@ -82,40 +86,27 @@ RapidIngestor::PipelineComponentRegistry::Instance plugin_factory(
 		&plugin_process, &plugin_bind};
 }
 
-RapidIngestor::PipelineComponentRegistry::Instance filter_factory(
-	const RapidIngestor::PipelineComponent& component, const RapidIngestor::Sink*) {
-	auto* state = new FilterState{
-		{std::string(component.filter_field),
-			std::string(component.filter_equals),
-			component.filter_integer,
-			component.filter_boolean,
-			component.filter_kind}};
-	std::shared_ptr<void> owner(state, [](void* raw) {
-		delete static_cast<FilterState*>(raw);
-	});
-	return {&filter_process, state, std::move(owner), nullptr, nullptr, nullptr,
-		nullptr};
-}
-
-void route_process(RapidIngestor::PipelineExecutionPlan& plan, size_t node,
-	void* raw, std::string_view, const RapidIngestor::StackLogFrame& value) {
-	auto* route = static_cast<const RapidIngestor::PipelineRoute*>(raw);
-	for (const auto& rule : route->rules) {
-		if (route->matches(rule, value)) {
-			plan.emit(node, rule.tag, value);
-		}
+// A transform as the configuration loader builds it: the JSON plus the
+// output ports it declares.
+RapidIngestor::PipelineComponent transform(const char* id, const char* type,
+	std::vector<seastar::sstring> inputs, const char* config) {
+	RapidIngestor::PipelineComponent component{id, type, std::move(inputs)};
+	component.plugin_config = nlohmann::json::parse(config);
+	for (auto& [name, tag] :
+		RapidIngestor::describeTransform(type, component.plugin_config)) {
+		component.output_ports.emplace_back(name, tag);
 	}
+	return component;
 }
 
-RapidIngestor::PipelineComponentRegistry::Instance route_factory(
-	const RapidIngestor::PipelineComponent& component,
-	const RapidIngestor::Sink*) {
-	auto* state = new RapidIngestor::PipelineRoute{component.route_rules};
-	std::shared_ptr<void> owner(state, [](void* raw) {
-		delete static_cast<RapidIngestor::PipelineRoute*>(raw);
-	});
-	return {&route_process, state, std::move(owner), nullptr, nullptr, nullptr,
-		nullptr};
+RapidIngestor::Sink sink(const char* id) {
+	RapidIngestor::Sink result;
+	result.id = id;
+	return result;
+}
+
+size_t received(const char* id) {
+	return memory_states.at(id)->received;
 }
 
 RapidIngestor::StackLogFrame frame(std::string_view status) {
@@ -160,8 +151,7 @@ int run_tests() {
 	components.registerType("forward", &source_process);
 	components.registerType("opentelemetry", &source_process);
 	components.registerType("custom_source", &source_process);
-	components.registerFactory("filter", &filter_factory);
-	components.registerFactory("route", &route_factory);
+	registerBuiltinTransforms(components);
 	components.registerFactory("memory_sink", &memory_factory);
 	components.registerPlugin("custom_plugin", &plugin_init, &plugin_factory);
 	PipelinePortRegistry ports;
@@ -313,6 +303,80 @@ int run_tests() {
 	route_router.add("otel.trace", frame("ok"));
 	if (route_router.rowsInserted() != 2) {
 		std::cerr << "route transform did not select named branches\n";
+		return 1;
+	}
+
+	// A record that matches no route goes to `_unmatched` and nowhere else;
+	// a consumer of the bare route id keeps receiving matched records only.
+	PipelineGraph unmatched_graph;
+	unmatched_graph.add({"source", "opentelemetry", {}});
+	unmatched_graph.add(transform("split", "route", {"source.traces"},
+		R"json({"route": {"errors": ".status == \"error\""}})json"));
+	unmatched_graph.add({"errors_only", "memory_sink", {"split.errors"}});
+	unmatched_graph.add({"rest", "memory_sink", {"split._unmatched"}});
+	unmatched_graph.add({"matched", "memory_sink", {"split"}});
+	unmatched_graph.validate();
+	PipelineRouter unmatched_router(
+		{sink("errors_only"), sink("rest"), sink("matched")},
+		std::move(unmatched_graph), "source", components, ports);
+	unmatched_router.add("otel.trace", frame("error"));
+	unmatched_router.add("otel.trace", frame("ok"));
+	unmatched_router.add("otel.trace", frame("ok"));
+	if (received("errors_only") != 1 || received("rest") != 2 ||
+		received("matched") != 1) {
+		std::cerr << "route did not isolate unmatched records\n";
+		return 1;
+	}
+
+	// remap: converted records leave on the default output, failed ones on
+	// `dropped` when rerouted, or unmodified when errors are not dropped.
+	PipelineGraph remap_graph;
+	remap_graph.add({"source", "opentelemetry", {}});
+	remap_graph.add(transform("strict", "remap", {"source.traces"},
+		R"json({"source": ".n = to_int!(.status)", "drop_on_error": true,
+			"reroute_dropped": true})json"));
+	remap_graph.add(transform("lenient", "remap", {"source.traces"},
+		R"json({"source": ".n = to_int!(.status)"})json"));
+	remap_graph.add({"converted", "memory_sink", {"strict"}});
+	remap_graph.add({"failed", "memory_sink", {"strict.dropped"}});
+	remap_graph.add({"passthrough", "memory_sink", {"lenient"}});
+	remap_graph.validate();
+	PipelineRouter remap_router(
+		{sink("converted"), sink("failed"), sink("passthrough")},
+		std::move(remap_graph), "source", components, ports);
+	remap_router.add("otel.trace", frame("7"));
+	if (received("converted") != 1 || received("failed") != 0 ||
+		memory_states.at("converted")->last_n != 7 ||
+		memory_states.at("passthrough")->last_n != 7) {
+		std::cerr << "remap did not convert the record\n";
+		return 1;
+	}
+	remap_router.add("otel.trace", frame("not a number"));
+	if (received("converted") != 1 || received("failed") != 1 ||
+		received("passthrough") != 2 ||
+		memory_states.at("passthrough")->last_n != -1) {
+		std::cerr << "remap did not apply its error policy\n";
+		return 1;
+	}
+
+	PipelineGraph volume_graph;
+	volume_graph.add({"source", "opentelemetry", {}});
+	volume_graph.add(transform("sampled", "sample", {"source.traces"},
+		R"json({"rate": 2})json"));
+	volume_graph.add(transform("limited", "throttle", {"source.traces"},
+		R"json({"threshold": 2, "window_secs": 3600})json"));
+	volume_graph.add({"sample_out", "memory_sink", {"sampled"}});
+	volume_graph.add({"throttle_out", "memory_sink", {"limited"}});
+	volume_graph.validate();
+	PipelineRouter volume_router({sink("sample_out"), sink("throttle_out")},
+		std::move(volume_graph), "source", components, ports);
+	for (int i = 0; i < 5; ++i) {
+		volume_router.add("otel.trace", frame("ok"));
+	}
+	if (received("sample_out") != 3 ||
+		memory_states.at("sample_out")->sample_rate != "2" ||
+		received("throttle_out") != 2) {
+		std::cerr << "sample or throttle did not limit the stream\n";
 		return 1;
 	}
 

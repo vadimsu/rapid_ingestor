@@ -83,8 +83,12 @@ Configuration:
   `ports` object whose values are runtime tags. The compiler validates
   references, duplicate IDs, cycles, and computes a deterministic topological
   order. Unknown or conflicting ports fail during runtime-plan compilation.
-  Synchronous `filter` and named equality-branch `route` transforms execute
-  through the compiled runtime plan.
+  Synchronous `filter`, `route`, `remap`, `sample`, and `throttle` transforms
+  execute through the compiled runtime plan. Conditions and `remap` programs
+  are a subset of VRL, compiled once per shard into a flat node array
+  (`src/rapid_ingestor_vrl.cc`) and evaluated against the record's field
+  index without copying field values; `src/rapid_ingestor_transforms.cc`
+  holds the per-shard transform state.
 - Example sink configs under `benchmarking/`, one per mode:
 	- `config.json` / `config_vm_loopback.json` / `config_unixdomain.json` - default single-column `raw_text` mode (unchanged `payload` column)
 	- `config_single_column_text.json` - single-column mode with a renamed `target_column` and explicit flat-text `encoding`
@@ -93,10 +97,8 @@ Configuration:
 	- `config_multi_column_aliasing.json` - multi-column mode focused purely on explicit aliasing (every `source` field renamed to a differently-named `target_column`)
 - The current runtime adapter still starts the first usable source and first
   sink. Runtime routing now follows the compiled graph and supports sink
-  fan-out. The runtime supports synchronous exact-equality `filter` transforms
-  over strings, signed integers, and booleans;
-  other transform types are rejected explicitly until their execution
-  semantics are implemented.
+  fan-out. Transform types without a registered factory are rejected when
+  the runtime plan is compiled.
 
 - Runtime components use a dynamically constructed compiled execution plan.
   Each node stores a process function, component state, and prebuilt numeric

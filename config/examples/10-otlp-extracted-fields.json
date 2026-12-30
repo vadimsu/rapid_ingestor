@@ -1,0 +1,70 @@
+{
+  "schema_version": 1,
+  "_comment": "OTLP records are emitted per span, metric, and log record. Each row keeps the complete enclosing resource payload while exposing extracted fields for routing and ClickHouse columns.",
+  "sources": {
+    "otlp_in": {
+      "type": "opentelemetry",
+      "grpc": {
+        "address": "127.0.0.1:4317"
+      }
+    }
+  },
+  "transforms": {
+    "error_traces": {
+      "type": "filter",
+      "inputs": ["otlp_in.traces"],
+      "condition": {
+        "field": "status",
+        "equals": "ERROR"
+      }
+    },
+    "application_logs": {
+      "type": "filter",
+      "inputs": ["otlp_in.logs"],
+      "condition": {
+        "field": "service.name",
+        "equals": "checkout"
+      }
+    }
+  },
+  "sinks": {
+    "traces": {
+      "type": "clickhouse",
+      "inputs": ["error_traces"],
+      "table": "otel_traces",
+      "columns": [
+        { "source": "payload", "target_column": "payload", "type": "string" },
+        { "source": "service.name", "target_column": "service_name", "type": "string" },
+        { "source": "environment", "target_column": "environment", "type": "string" },
+        { "source": "trace_id", "target_column": "trace_id", "type": "string" },
+        { "source": "span_id", "target_column": "span_id", "type": "string" },
+        { "source": "status", "target_column": "status", "type": "string" }
+      ]
+    },
+    "logs": {
+      "type": "clickhouse",
+      "inputs": ["application_logs"],
+      "table": "otel_logs",
+      "columns": [
+        { "source": "payload", "target_column": "payload", "type": "string" },
+        { "source": "service.name", "target_column": "service_name", "type": "string" },
+        { "source": "environment", "target_column": "environment", "type": "string" },
+        { "source": "severity", "target_column": "severity", "type": "string" },
+        { "source": "trace_id", "target_column": "trace_id", "type": "string" },
+        { "source": "span_id", "target_column": "span_id", "type": "string" },
+        { "source": "log_body", "target_column": "log_body", "type": "string" }
+      ]
+    },
+    "metrics": {
+      "type": "clickhouse",
+      "inputs": ["otlp_in.metrics"],
+      "table": "otel_metrics",
+      "columns": [
+        { "source": "payload", "target_column": "payload", "type": "string" },
+        { "source": "service.name", "target_column": "service_name", "type": "string" },
+        { "source": "environment", "target_column": "environment", "type": "string" },
+        { "source": "metric_name", "target_column": "metric_name", "type": "string" }
+      ]
+    }
+  }
+}

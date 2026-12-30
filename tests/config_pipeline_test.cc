@@ -57,6 +57,7 @@ std::string write_route_config() {
 	std::string path = "/tmp/rapid_ingestor_config_pipeline_" +
 		std::to_string(static_cast<long long>(::getpid())) + "_route.json";
 	nlohmann::json config;
+	config["schema_version"] = 1;
 	config["sources"]["source"] = {
 		{"type", "opentelemetry"},
 		{"grpc", {{"address", "127.0.0.1:4317"}}}};
@@ -69,6 +70,11 @@ std::string write_route_config() {
 	config["sinks"]["sink"]["type"] = "clickhouse";
 	config["sinks"]["sink"]["inputs"] = {"branch.errors"};
 	config["sinks"]["sink"]["table"] = "events";
+	config["sinks"]["sink"]["columns"] = nlohmann::json::array({
+		{{"source", "payload"}, {"target_column", "payload"}, {"type", "string"}},
+		{{"source", "service.name"}, {"target_column", "service_name"},
+			{"type", "string"}}
+	});
 	std::ofstream output(path);
 	if (!output) {
 		throw std::runtime_error("failed to create route configuration");
@@ -113,12 +119,102 @@ seastar::future<> read_route_config(const std::string& path) {
 				const auto& components = config->getPipeline().components();
 				if (components.size() != 3 ||
 					components[1].route_rules.size() != 2 ||
-					components[1].output_ports.size() != 2) {
+					// errors, ok and the implicit _unmatched port
+					components[1].output_ports.size() != 3 ||
+					config->schemaVersion() != 1 ||
+					config->getSinks()[0].columns.size() != 2) {
 					return seastar::make_exception_future<>(
 						std::runtime_error("route configuration was not preserved"));
 				}
 				return seastar::make_ready_future<>();
 			});
+}
+
+std::string write_transforms_config(const std::string& suffix,
+	const std::string& remap_source) {
+	std::string path = "/tmp/rapid_ingestor_config_pipeline_" +
+		std::to_string(static_cast<long long>(::getpid())) + "_" + suffix + ".json";
+	nlohmann::json config;
+	config["sources"]["source"] = {
+		{"type", "opentelemetry"},
+		{"grpc", {{"address", "127.0.0.1:4317"}}}};
+	auto& transforms = config["transforms"];
+	transforms["a_keep"] = {{"type", "filter"}, {"inputs", {"source.logs"}},
+		{"condition", ".severity != \"DEBUG\" && exists(.trace_id)"}};
+	transforms["b_shape"] = {{"type", "remap"}, {"inputs", {"a_keep"}},
+		{"source", remap_source}, {"reroute_dropped", true}};
+	transforms["c_split"] = {{"type", "route"}, {"inputs", {"b_shape"}},
+		{"route", {{"errors", {{"type", "vrl"},
+			{"source", ".severity == \"ERROR\""}}}}}};
+	transforms["d_sample"] = {{"type", "sample"},
+		{"inputs", {"c_split._unmatched"}}, {"rate", 10},
+		{"key_field", "trace_id"}};
+	transforms["e_limit"] = {{"type", "throttle"}, {"inputs", {"d_sample"}},
+		{"threshold", 100}, {"window_secs", 1},
+		{"key_field", "{{ service.name }}"}};
+	config["sinks"]["sink"] = {{"type", "clickhouse"},
+		{"inputs", {"c_split.errors", "e_limit", "b_shape.dropped"}},
+		{"table", "events"}};
+	std::ofstream output(path);
+	if (!output) {
+		throw std::runtime_error("failed to create transforms configuration");
+	}
+	output << config.dump();
+	return path;
+}
+
+// `expected_error` empty: the configuration must load. Otherwise loading
+// must fail with a message that starts with it.
+seastar::future<> read_transforms_config(const std::string& path,
+	std::string expected_error) {
+	auto config = seastar::make_lw_shared<Config>(path);
+	return config->read().then_wrapped(
+		[config, path, expected_error](auto result) {
+			std::remove(path.c_str());
+			if (result.failed()) {
+				std::string message;
+				try {
+					std::rethrow_exception(result.get_exception());
+				} catch (const std::exception& error) {
+					message = error.what();
+				}
+				if (expected_error.empty() ||
+					message.rfind(expected_error, 0) != 0) {
+					return seastar::make_exception_future<>(std::runtime_error(
+						"unexpected transform configuration error: " + message));
+				}
+				return seastar::make_ready_future<>();
+			}
+			const auto& components = config->getPipeline().components();
+			if (!expected_error.empty() || components.size() != 7 ||
+				components[2].output_ports.size() != 1 ||
+				components[2].output_ports[0].first != "dropped" ||
+				components[3].output_ports.size() != 2) {
+				return seastar::make_exception_future<>(std::runtime_error(
+					"transform configuration was not preserved"));
+			}
+			return seastar::make_ready_future<>();
+		});
+}
+
+std::string write_future_schema_config() {
+	auto path = "/tmp/rapid_ingestor_config_pipeline_" +
+			std::to_string(static_cast<long long>(::getpid())) + "_future.json";
+	nlohmann::json config;
+	config["schema_version"] = 2;
+	config["sources"]["source"] = {
+			{"type", "opentelemetry"},
+			{"grpc", {{"address", "127.0.0.1:4317"}}}};
+	config["sinks"]["sink"] = {
+			{"type", "clickhouse"},
+			{"inputs", {"source"}},
+			{"table", "events"}};
+	std::ofstream output(path);
+	if (!output) {
+			throw std::runtime_error("failed to create future-schema configuration");
+	}
+	output << config.dump();
+	return path;
 }
 
 std::string write_tls_config() {
@@ -206,7 +302,12 @@ int main(int argc, char** argv) {
 		auto missing_path = write_config("missing", "null");
 		auto unsupported_path = write_config("unsupported", "[]");
 		auto route_path = write_route_config();
+		auto future_schema_path = write_future_schema_config();
 		auto tls_path = write_tls_config();
+		auto transforms_path = write_transforms_config("transforms",
+			".service = del(.\"service.name\")\n.attempts = to_int!(.attempts)");
+		auto invalid_transforms_path = write_transforms_config(
+			"invalid_transforms", ".service = unknown(.x)");
 
 		return read_config(string_path, false, PipelineFilterValueKind::String)
 			.then([integer_path] {
@@ -223,8 +324,16 @@ int main(int argc, char** argv) {
 					PipelineFilterValueKind::String);
 			}).then([route_path] {
 				return read_route_config(route_path);
+			}).then([future_schema_path] {
+				return read_config(future_schema_path, true,
+					PipelineFilterValueKind::String);
 			}).then([tls_path] {
 				return read_tls_config(tls_path);
+			}).then([transforms_path] {
+				return read_transforms_config(transforms_path, {});
+			}).then([invalid_transforms_path] {
+				return read_transforms_config(invalid_transforms_path,
+					"transforms.b_shape: source: VRL error at line 1, column 12:");
 			}).then_wrapped([](auto result) {
 				result.get();
 				std::cout << "configuration pipeline tests passed\n";

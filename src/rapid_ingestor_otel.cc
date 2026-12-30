@@ -2,10 +2,13 @@
 #include <unordered_map>
 #include <vector>
 #include <array>
+#include <initializer_list>
 #include <cstring>
 #include <stdexcept>
+#include <string>
 #include <nghttp2/nghttp2.h>
 #include <google/protobuf/util/json_util.h>
+#include <google/protobuf/descriptor.h>
 #include "rapid_ingestor_listener.hh"
 #include "rapid_ingestor_otel.hh"
 #include "rapid_ingestor_nghttp2_callbacks.hh"
@@ -20,6 +23,167 @@ extern "C" {
 	nghttp2_ssize nghttp2_session_mem_send2(nghttp2_session *session,
                                         const uint8_t **data_ptr);
 };
+
+namespace {
+
+using ProtoMessage = google::protobuf::Message;
+using FieldDescriptor = google::protobuf::FieldDescriptor;
+using Reflection = google::protobuf::Reflection;
+
+const FieldDescriptor* findField(
+	const ProtoMessage& message, std::string_view name) {
+	return message.GetDescriptor()->FindFieldByName(std::string(name));
+}
+
+const ProtoMessage* messageField(
+	const ProtoMessage& message, std::string_view name) {
+	auto* field = findField(message, name);
+	if (!field || field->cpp_type() != FieldDescriptor::CPPTYPE_MESSAGE ||
+		field->is_repeated()) {
+		return nullptr;
+	}
+	const auto* reflection = message.GetReflection();
+	if (!reflection->HasField(message, field)) {
+		return nullptr;
+	}
+	return &reflection->GetMessage(message, field);
+}
+
+template <typename Callback>
+void forEachMessageField(
+	const ProtoMessage& message, std::string_view name, Callback&& callback) {
+	auto* field = findField(message, name);
+	if (!field || field->cpp_type() != FieldDescriptor::CPPTYPE_MESSAGE ||
+		!field->is_repeated()) {
+		return;
+	}
+	const auto* reflection = message.GetReflection();
+	for (int i = 0; i < reflection->FieldSize(message, field); ++i) {
+		callback(reflection->GetRepeatedMessage(message, field, i));
+	}
+}
+
+std::string stringField(const ProtoMessage& message, std::string_view name) {
+	auto* field = findField(message, name);
+	if (!field || field->cpp_type() != FieldDescriptor::CPPTYPE_STRING ||
+		field->is_repeated()) {
+		return {};
+	}
+	return message.GetReflection()->GetString(message, field);
+}
+
+std::string enumFieldName(const ProtoMessage& message, std::string_view name) {
+	auto* field = findField(message, name);
+	if (!field || field->cpp_type() != FieldDescriptor::CPPTYPE_ENUM ||
+		field->is_repeated()) {
+		return {};
+	}
+	const auto* value = message.GetReflection()->GetEnum(message, field);
+	return value ? std::string(value->name()) : std::string{};
+}
+
+std::string anyValueText(const ProtoMessage& value) {
+	const auto* reflection = value.GetReflection();
+	const auto* descriptor = value.GetDescriptor();
+	for (int i = 0; i < descriptor->field_count(); ++i) {
+		const auto* field = descriptor->field(i);
+		if (!field->containing_oneof() || !reflection->HasField(value, field)) {
+			continue;
+		}
+		switch (field->cpp_type()) {
+			case FieldDescriptor::CPPTYPE_STRING:
+				return reflection->GetString(value, field);
+			case FieldDescriptor::CPPTYPE_INT32:
+				return std::to_string(reflection->GetInt32(value, field));
+			case FieldDescriptor::CPPTYPE_INT64:
+				return std::to_string(reflection->GetInt64(value, field));
+			case FieldDescriptor::CPPTYPE_UINT32:
+				return std::to_string(reflection->GetUInt32(value, field));
+			case FieldDescriptor::CPPTYPE_UINT64:
+				return std::to_string(reflection->GetUInt64(value, field));
+			case FieldDescriptor::CPPTYPE_DOUBLE:
+				return std::to_string(reflection->GetDouble(value, field));
+			case FieldDescriptor::CPPTYPE_FLOAT:
+				return std::to_string(reflection->GetFloat(value, field));
+			case FieldDescriptor::CPPTYPE_BOOL:
+				return reflection->GetBool(value, field) ? "true" : "false";
+			case FieldDescriptor::CPPTYPE_ENUM: {
+				const auto* enum_value = reflection->GetEnum(value, field);
+				return enum_value ? std::string(enum_value->name()) : std::string{};
+			}
+			case FieldDescriptor::CPPTYPE_MESSAGE: {
+				std::string json;
+				if (google::protobuf::util::MessageToJsonString(
+						reflection->GetMessage(value, field), &json).ok()) {
+					return json;
+				}
+				return {};
+			}
+		}
+	}
+	return {};
+}
+
+std::optional<std::string> resourceAttribute(
+	const ProtoMessage* resource,
+	std::initializer_list<std::string_view> names) {
+	if (!resource) {
+		return std::nullopt;
+	}
+	std::optional<std::string> result;
+	forEachMessageField(*resource, "attributes", [&](const ProtoMessage& attribute) {
+		if (result) {
+			return;
+		}
+		auto key = stringField(attribute, "key");
+		bool matches = false;
+		for (auto name : names) {
+			matches = matches || key == name;
+		}
+		if (!matches) {
+			return;
+		}
+		if (auto* value = messageField(attribute, "value")) {
+			result = anyValueText(*value);
+		}
+	});
+	return result;
+}
+
+std::string hexEncode(std::string_view bytes) {
+	static constexpr char digits[] = "0123456789abcdef";
+	std::string result;
+	result.reserve(bytes.size() * 2);
+	for (unsigned char byte : bytes) {
+		result.push_back(digits[byte >> 4]);
+		result.push_back(digits[byte & 0x0f]);
+	}
+	return result;
+}
+
+std::string stripEnumPrefix(std::string value, std::string_view prefix) {
+	if (value.starts_with(prefix)) {
+		value.erase(0, prefix.size());
+	}
+	return value;
+}
+
+void addExtractedField(
+	StackLogFrame& frame, std::array<std::string, 8>& values, size_t& next,
+	std::string_view key, std::string value) {
+	if (value.empty() || next >= values.size() ||
+		frame.count >= MAX_FIELDS_PER_LOG) {
+		return;
+	}
+	values[next] = std::move(value);
+	frame.elements[frame.count++] = {
+		.type = MsgPackType::String,
+		.key = key,
+		.val = values[next]};
+	++next;
+}
+
+} // namespace
 
 OtelProtocol::OtelProtocol(seastar::socket_address addr) : _addr(addr), _session(nullptr){}
 OtelProtocol::~OtelProtocol(){
@@ -80,6 +244,19 @@ void OtelProtocol::setBackpressure(IsOverloaded isOverloaded, WaitForCapacity wa
 
 void OtelProtocol::setMetrics(ComponentMetricsHandle* metrics) {
 	_metrics = metrics;
+}
+
+bool OtelProtocol::prepare_json_payload(
+	const google::protobuf::Message& message) {
+	_json_buffer.clear();
+	auto status = google::protobuf::util::MessageToJsonString(message, &_json_buffer);
+	if (!status.ok()) {
+		fmt::print(stderr, "Failed to serialize OTLP record as JSON: {}\n",
+		           status.message());
+		++_stats.fatalErrors;
+		return false;
+	}
+	return true;
 }
 
 StreamCtx* OtelProtocol::create_stream(int32_t stream_id){
@@ -171,25 +348,97 @@ void OtelProtocol::send_grpc_ok(int32_t stream_id) {
 
 void OtelProtocol::emit_json_record(
 	std::string_view tag, const google::protobuf::Message& message) {
-	_json_buffer.clear();
-	auto status = google::protobuf::util::MessageToJsonString(message, &_json_buffer);
-	if (!status.ok()) {
-		fmt::print(stderr, "Failed to serialize OTLP record as JSON: {}\n",
-		           status.message());
-		++_stats.fatalErrors;
+	if (!prepare_json_payload(message)) {
 		return;
 	}
+	emit_extracted_record(tag, nullptr, nullptr, OtlpItemKind::Resource);
+}
 
+void OtelProtocol::emit_extracted_record(
+	std::string_view tag, const google::protobuf::Message* item,
+	const google::protobuf::Message* resource, OtlpItemKind kind) {
 	if (!_sink) {
 		return;
 	}
 
+	for (auto& value : _field_values) {
+		value.clear();
+	}
 	StackLogFrame frame;
 	frame.count = 1;
 	frame.elements[0] = MsgPackElement{
 		.type = MsgPackType::String,
 		.key = "payload",
 		.val = _json_buffer};
+
+	size_t next_value = 0;
+	if (auto service = resourceAttribute(resource, {"service.name"})) {
+		addExtractedField(frame, _field_values, next_value,
+			"service.name", std::move(*service));
+	}
+	if (auto environment = resourceAttribute(
+			resource, {"deployment.environment.name", "deployment.environment"})) {
+		addExtractedField(frame, _field_values, next_value,
+			"environment", std::move(*environment));
+	}
+	if (item) {
+		switch (kind) {
+			case OtlpItemKind::Trace: {
+				auto trace_id = stringField(*item, "trace_id");
+				auto span_id = stringField(*item, "span_id");
+				if (!trace_id.empty()) {
+					addExtractedField(frame, _field_values, next_value,
+						"trace_id", hexEncode(trace_id));
+				}
+				if (!span_id.empty()) {
+					addExtractedField(frame, _field_values, next_value,
+						"span_id", hexEncode(span_id));
+				}
+				std::string status = "UNSET";
+				if (auto* status_message = messageField(*item, "status")) {
+					status = stripEnumPrefix(
+						enumFieldName(*status_message, "code"), "STATUS_CODE_");
+					if (status.empty()) {
+						status = "UNSET";
+					}
+				}
+				addExtractedField(frame, _field_values, next_value,
+					"status", std::move(status));
+				break;
+			}
+			case OtlpItemKind::Metric:
+				addExtractedField(frame, _field_values, next_value,
+					"metric_name", stringField(*item, "name"));
+				break;
+			case OtlpItemKind::Log: {
+				auto severity = stringField(*item, "severity_text");
+				if (severity.empty()) {
+					severity = stripEnumPrefix(
+						enumFieldName(*item, "severity_number"),
+						"SEVERITY_NUMBER_");
+				}
+				addExtractedField(frame, _field_values, next_value,
+					"severity", std::move(severity));
+				auto trace_id = stringField(*item, "trace_id");
+				auto span_id = stringField(*item, "span_id");
+				if (!trace_id.empty()) {
+					addExtractedField(frame, _field_values, next_value,
+						"trace_id", hexEncode(trace_id));
+				}
+				if (!span_id.empty()) {
+					addExtractedField(frame, _field_values, next_value,
+						"span_id", hexEncode(span_id));
+				}
+				if (auto* body = messageField(*item, "body")) {
+					addExtractedField(frame, _field_values, next_value,
+						"log_body", anyValueText(*body));
+				}
+				break;
+			}
+			case OtlpItemKind::Resource:
+				break;
+		}
+	}
 	_sink(tag, frame);
 }
 
@@ -202,7 +451,24 @@ void OtelProtocol::handle_trace_batch(
 			++_metrics->messages_received;
 			_metrics->bytes_received += resource_spans.ByteSizeLong();
 		}
-		emit_json_record("otel.trace", resource_spans);
+		if (!prepare_json_payload(resource_spans)) {
+			continue;
+		}
+		const auto* resource = messageField(resource_spans, "resource");
+		bool emitted = false;
+		forEachMessageField(resource_spans, "scope_spans",
+			[&](const ProtoMessage& scope_spans) {
+				forEachMessageField(scope_spans, "spans",
+					[&](const ProtoMessage& span) {
+						emit_extracted_record(
+							"otel.trace", &span, resource, OtlpItemKind::Trace);
+						emitted = true;
+					});
+			});
+		if (!emitted) {
+			emit_extracted_record(
+				"otel.trace", nullptr, resource, OtlpItemKind::Resource);
+		}
 	}
 }
 
@@ -215,7 +481,24 @@ void OtelProtocol::handle_metrics_batch(
 			++_metrics->messages_received;
 			_metrics->bytes_received += resource_metrics.ByteSizeLong();
 		}
-		emit_json_record("otel.metrics", resource_metrics);
+		if (!prepare_json_payload(resource_metrics)) {
+			continue;
+		}
+		const auto* resource = messageField(resource_metrics, "resource");
+		bool emitted = false;
+		forEachMessageField(resource_metrics, "scope_metrics",
+			[&](const ProtoMessage& scope_metrics) {
+				forEachMessageField(scope_metrics, "metrics",
+					[&](const ProtoMessage& metric) {
+						emit_extracted_record(
+							"otel.metrics", &metric, resource, OtlpItemKind::Metric);
+						emitted = true;
+					});
+			});
+		if (!emitted) {
+			emit_extracted_record(
+				"otel.metrics", nullptr, resource, OtlpItemKind::Resource);
+		}
 	}
 }
 
@@ -228,7 +511,24 @@ void OtelProtocol::handle_logs_batch(
 			++_metrics->messages_received;
 			_metrics->bytes_received += resource_logs.ByteSizeLong();
 		}
-		emit_json_record("otel.logs", resource_logs);
+		if (!prepare_json_payload(resource_logs)) {
+			continue;
+		}
+		const auto* resource = messageField(resource_logs, "resource");
+		bool emitted = false;
+		forEachMessageField(resource_logs, "scope_logs",
+			[&](const ProtoMessage& scope_logs) {
+				forEachMessageField(scope_logs, "log_records",
+					[&](const ProtoMessage& log_record) {
+						emit_extracted_record(
+							"otel.log", &log_record, resource, OtlpItemKind::Log);
+						emitted = true;
+					});
+			});
+		if (!emitted) {
+			emit_extracted_record(
+				"otel.log", nullptr, resource, OtlpItemKind::Resource);
+		}
 	}
 }
 

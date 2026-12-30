@@ -4,7 +4,8 @@ A high-throughput, low-overhead telemetry collector built on
 [Seastar](https://seastar.io/) (share-nothing, thread-per-core, zero-copy
 I/O). It accepts the Fluent Forward protocol and OTLP/gRPC (traces, metrics,
 logs), optionally transforms records through a small compiled pipeline
-(`filter`, `route`), and writes them into ClickHouse over its native TCP
+(`filter`, `route`, `remap`, `sample`, `throttle`), and writes them into
+ClickHouse over its native TCP
 protocol. See [architecture.md](architecture.md) for the full design
 rationale and internals.
 
@@ -61,12 +62,58 @@ launchers.
 
 ## Testing
 
+### Run all tests
+
+The top-level [run_all_tests.py](run_all_tests.py) orchestrates the repository
+test suites in dependency-safe order:
+
+1. CTest unit/regression tests
+2. ClickHouse-free OTLP integration and connection-cleanup test
+3. Full TLS/Forward/OTLP, ClickHouse batching, backpressure, and optional
+   outage/reconnect system test
+4. Transforms, batch-1/batch-2 VRL, ClickHouse exact-count, and Forward route
+   system test
+
+Run the default finite suite with:
+
+```sh
+python3 run_all_tests.py
+```
+
+Useful options include:
+
+```sh
+python3 run_all_tests.py \
+  --records 100000 \
+  --transforms-batches 20 \
+  --verbose
+```
+
+The existing system-test outage modes can be enabled through the same runner:
+
+```sh
+python3 run_all_tests.py --clickhouse-reconnect --duration 120
+python3 run_all_tests.py --clickhouse-buffer-test
+python3 run_all_tests.py --clickhouse-disk-spill-test
+```
+
+Use `--skip-ctest`, `--skip-otel-integration`, `--skip-system`, or
+`--skip-transforms` to select suites. Use repeated `--system-arg ARG` or
+`--transforms-arg ARG` options to pass an option not exposed directly by the
+orchestrator. The default runner fails fast; add `--keep-going` to run all
+selected suites and report failures together. Use `--skip-build` when all
+collector, generator, and CTest binaries have already been built.
+
 ### OTLP integration test
 
 The OTLP traffic generator can be built as the `otel_traffic_gen` CMake
 target (or separately using `otel_traffic_gen/build.sh`). It sends one
 request at a time per connection and reports a failure if the server does
 not return a successful gRPC status.
+
+Generated traces, metrics, and logs include representative extraction fields:
+`service.name`, `deployment.environment.name`, trace/span IDs, trace status,
+log severity, metric name, and log body.
 
 Collector statistics are printed separately for each labeled listener. Row
 counts can lag message counts while ClickHouse batches are being flushed.
@@ -112,6 +159,27 @@ python3 tests/system_test.py --duration 300
 During the sustained phase, plain Forward, TLS Forward, plain OTLP, and TLS
 OTLP traffic generators run concurrently. This keeps all listener paths
 active while backpressure and ClickHouse delivery are exercised.
+
+### Transforms end-to-end test
+
+The deterministic transforms test requires a running ClickHouse server,
+`clickhouse-client`, the collector, and the OTLP traffic generator. It drops
+uniquely named ClickHouse tables before the run, verifies that the collector
+creates all configured sink tables, sends finite trace/log/metric phases, and
+checks exact row counts before dropping the tables again:
+
+```sh
+cmake --build build --target rapid_ingestor
+cmake --build otel_traffic_gen --target otel_traffic_gen
+python3 tests/transforms_system_test.py
+```
+
+Use `--batches N` to change the number of records sent in each phase,
+`--verbose` to print generator output, or `--keep-tables` to retain the
+uniquely named tables for inspection. The test fixture is
+[config/examples/11-transforms-test.json](config/examples/11-transforms-test.json);
+the production-style example remains
+[config/examples/11-transforms.json](config/examples/11-transforms.json).
 
 To exercise ClickHouse connection loss and recovery, use the opt-in
 reconnection case. The test first runs the configured generator phase to
@@ -226,13 +294,20 @@ the production invocation used for comparison.
 The collector accepts a legacy flat-array configuration and a named,
 Vector-style graph configuration (`sources` / `transforms` / `sinks` wired
 together with `inputs` references). It supports Fluent Forward and
-OpenTelemetry/gRPC sources, synchronous `filter`/`route` transforms, a
+OpenTelemetry/gRPC sources, synchronous Vector-style transforms (`filter`,
+`route`, `remap`, `sample`, `throttle`) driven by a compiled subset of VRL, a
 ClickHouse sink with single-column and multi-column serialization modes,
 TLS/mutual TLS, credential injection, byte-based backpressure/batching, a
 persistent on-disk spill queue, and an opt-in internal metrics +
 Prometheus-exporter pair. Configuration loading validates component IDs,
 references, cycles, and deterministic topological ordering before any
 listener starts.
+
+OTLP records retain their complete resource payload while exposing selected
+fields such as `service.name`, `environment`, `trace_id`, `span_id`, `status`,
+`severity`, `metric_name`, and `log_body` for routing and ClickHouse columns.
+Use `rapid_ingestor validate-config <path>` to validate a file without
+starting listeners.
 
 See [config/README.md](config/README.md) for the complete field-by-field
 guide and [config/examples/](config/examples) for runnable example files

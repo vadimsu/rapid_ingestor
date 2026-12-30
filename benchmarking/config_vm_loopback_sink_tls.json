@@ -69,7 +69,7 @@
 	"sinks":{
 		"clickhouse_otel_tls":{
 			"type":"clickhouse",
-			"inputs":["otel_tls_in"],
+			"inputs":["otel_tls_in", "otel_in"],
 			"database_table":"events",
 			"mode":"raw_text",
 			"host":"127.0.0.1",

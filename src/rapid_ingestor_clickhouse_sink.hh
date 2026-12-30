@@ -62,8 +62,8 @@ enum class FieldEncoding { Text, Json };
 // Sink::columns in rapid_ingestor_config.hh): one native_protocol.hh wire
 // shape per type - String is VarUInt-length-prefixed bytes, Int64/Bool are
 // fixed-width (8/1 bytes), matching ClickHouse's own native representation
-// for Int64/UInt8.
-enum class CHColumnType { String, Int64, Bool };
+// for Int64/UInt8. Float64 is the 8-byte little-endian IEEE-754 value.
+enum class CHColumnType { String, Int64, Bool, Float64 };
 
 // One explicit field->column mapping for the multi-column schema mode (see
 // Sink::columns): `source` is the StackLogFrame field name looked up on each

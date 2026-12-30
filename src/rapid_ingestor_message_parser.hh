@@ -9,6 +9,7 @@
 #include <bit>
 #include <vector>
 #include <functional>
+#include <limits>
 #if __cplusplus < 202302L
 #include <type_traits>
 #endif
@@ -46,12 +47,32 @@ constexpr T byteswap_compat(T value) noexcept {
 }
 #endif
 
-enum class MsgPackType : uint8_t { Integer, String, Map, Array, Boolean };
+// Float values are big-endian IEEE-754 (4 or 8 bytes, the msgpack float
+// payload layout); Null carries an empty `val`. Both are produced by
+// transforms (see rapid_ingestor_vrl.hh).
+enum class MsgPackType : uint8_t { Integer, String, Map, Array, Boolean, Float, Null };
 
 struct MsgPackElement {
     MsgPackType type;
     std::string_view key;
     std::string_view val;
+    double as_float() const {
+        if (val.size() == 4) {
+            uint32_t bits;
+            std::memcpy(&bits, val.data(), sizeof(bits));
+            bits = __builtin_bswap32(bits);
+            float narrow;
+            std::memcpy(&narrow, &bits, sizeof(narrow));
+            return narrow;
+        }
+        if (val.size() != 8) return 0.0;
+        uint64_t bits;
+        std::memcpy(&bits, val.data(), sizeof(bits));
+        bits = __builtin_bswap64(bits);
+        double wide;
+        std::memcpy(&wide, &bits, sizeof(wide));
+        return wide;
+    }
     int64_t as_int() const {
         if (val.size() == 1) return static_cast<int8_t>(val[0]);
 #if __cplusplus >= 202302L
@@ -76,45 +97,317 @@ struct StackLogFrame {
     }
 };
 
-static inline  StackLogFrame parse_msgpack_map_zero_copy(std::string_view raw_buffer) {
-    StackLogFrame frame;
-    const uint8_t* ptr = reinterpret_cast<const uint8_t*>(raw_buffer.data());
-    const uint8_t* end = ptr + raw_buffer.size();
-    if (ptr >= end || (*ptr & 0xF0) != 0x80) return frame;
-    size_t map_size = *ptr & 0x0F; ptr++;
-    for (size_t i = 0; i < map_size && ptr < end && frame.count < MAX_FIELDS_PER_LOG; ++i) {
-        if ((*ptr & 0xE0) != 0xA0) break;
-        size_t key_len = *ptr & 0x1F; ptr++;
-        std::string_view key(reinterpret_cast<const char*>(ptr), key_len); ptr += key_len;
-        MsgPackElement elem; elem.key = key;
-        if ((*ptr & 0xE0) == 0xA0) {
-            elem.type = MsgPackType::String;
-            size_t str_len = *ptr & 0x1F; ptr++;
-            elem.val = std::string_view(reinterpret_cast<const char*>(ptr), str_len); ptr += str_len;
-        } else if (*ptr == 0xD2) {
-            elem.type = MsgPackType::Integer; ptr++;
-            elem.val = std::string_view(reinterpret_cast<const char*>(ptr), 4); ptr += 4;
-        } else if (*ptr == 0xC2 || *ptr == 0xC3) {
-            // msgpack false/true (0xC2/0xC3): point val at a static 0/1 byte
-            // (safe to reference indefinitely) rather than the 0xC2/0xC3 byte
-            // itself, so callers can test val[0] != 0 directly.
+struct MsgPackWalker {
+    static bool readBytes(std::string_view raw, size_t& offset,
+        size_t length, size_t* data_offset = nullptr) {
+        if (offset > raw.size() || length > raw.size() - offset) {
+            return false;
+        }
+        if (data_offset) {
+            *data_offset = offset;
+        }
+        offset += length;
+        return true;
+    }
+
+    static bool readUInt(std::string_view raw, size_t& offset,
+        size_t length, uint64_t& value) {
+        size_t data_offset = 0;
+        if (!readBytes(raw, offset, length, &data_offset)) {
+            return false;
+        }
+        value = 0;
+        for (size_t i = 0; i < length; ++i) {
+            value = (value << 8) |
+                static_cast<uint8_t>(raw[data_offset + i]);
+        }
+        return true;
+    }
+
+    static bool readContainerHeader(std::string_view raw, size_t& offset,
+        bool want_map, size_t& count) {
+        if (offset >= raw.size()) {
+            return false;
+        }
+        const uint8_t type = static_cast<uint8_t>(raw[offset++]);
+        bool is_map = false;
+        size_t length_bytes = 0;
+        if ((type & 0xF0) == 0x80) {
+            is_map = true;
+            count = type & 0x0F;
+        } else if ((type & 0xF0) == 0x90) {
+            count = type & 0x0F;
+        } else if (type == 0xDC || type == 0xDD ||
+            type == 0xDE || type == 0xDF) {
+            is_map = type == 0xDE || type == 0xDF;
+            length_bytes = type == 0xDC || type == 0xDE ? 2 : 4;
+            uint64_t length = 0;
+            if (!readUInt(raw, offset, length_bytes, length) ||
+                length > std::numeric_limits<size_t>::max()) {
+                return false;
+            }
+            count = static_cast<size_t>(length);
+        } else {
+            return false;
+        }
+        return is_map == want_map;
+    }
+
+    static bool skipObject(std::string_view raw, size_t& offset,
+        size_t depth = 0) {
+        if (offset >= raw.size() || depth > 64) {
+            return false;
+        }
+        const uint8_t type = static_cast<uint8_t>(raw[offset++]);
+        if (type <= 0x7F || type >= 0xE0 ||
+            type == 0xC0 || type == 0xC2 || type == 0xC3) {
+            return true;
+        }
+        if ((type & 0xE0) == 0xA0) {
+            return readBytes(raw, offset, type & 0x1F);
+        }
+        if ((type & 0xF0) == 0x80 || (type & 0xF0) == 0x90) {
+            const size_t count = type & 0x0F;
+            const bool is_map = (type & 0xF0) == 0x80;
+            for (size_t i = 0; i < count; ++i) {
+                if (!skipObject(raw, offset, depth + 1) ||
+                    (is_map && !skipObject(raw, offset, depth + 1))) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if (type == 0xDC || type == 0xDD || type == 0xDE || type == 0xDF) {
+            const bool is_map = type == 0xDE || type == 0xDF;
+            const size_t length_bytes = type == 0xDC || type == 0xDE ? 2 : 4;
+            uint64_t count = 0;
+            if (!readUInt(raw, offset, length_bytes, count) ||
+                count > std::numeric_limits<size_t>::max()) {
+                return false;
+            }
+            for (size_t i = 0; i < static_cast<size_t>(count); ++i) {
+                if (!skipObject(raw, offset, depth + 1) ||
+                    (is_map && !skipObject(raw, offset, depth + 1))) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        size_t payload = 0;
+        switch (type) {
+            case 0xCC: case 0xD0: payload = 1; break;
+            case 0xCD: case 0xD1: payload = 2; break;
+            case 0xCE: case 0xD2: case 0xCA: payload = 4; break;
+            case 0xCF: case 0xD3: case 0xCB: payload = 8; break;
+            case 0xD4: payload = 2; break;
+            case 0xD5: payload = 3; break;
+            case 0xD6: payload = 5; break;
+            case 0xD7: payload = 9; break;
+            case 0xD8: payload = 17; break;
+            case 0xD9: case 0xC4: {
+                uint64_t length = 0;
+                if (!readUInt(raw, offset, 1, length) ||
+                    length > std::numeric_limits<size_t>::max()) {
+                    return false;
+                }
+                return readBytes(raw, offset, static_cast<size_t>(length));
+            }
+            case 0xDA: case 0xC5: {
+                uint64_t length = 0;
+                if (!readUInt(raw, offset, 2, length) ||
+                    length > std::numeric_limits<size_t>::max()) {
+                    return false;
+                }
+                return readBytes(raw, offset, static_cast<size_t>(length));
+            }
+            case 0xDB: case 0xC6: {
+                uint64_t length = 0;
+                if (!readUInt(raw, offset, 4, length) ||
+                    length > std::numeric_limits<size_t>::max()) {
+                    return false;
+                }
+                return readBytes(raw, offset, static_cast<size_t>(length));
+            }
+            default:
+                return false;
+        }
+        return readBytes(raw, offset, payload);
+    }
+
+    static bool readValue(std::string_view raw, size_t& offset,
+        MsgPackElement& value) {
+        const size_t start = offset;
+        if (!skipObject(raw, offset)) {
+            return false;
+        }
+        const uint8_t token = static_cast<uint8_t>(raw[start]);
+        if ((token & 0xE0) == 0xA0 || token == 0xD9 ||
+            token == 0xDA || token == 0xDB ||
+            token == 0xC4 || token == 0xC5 || token == 0xC6) {
+            size_t header = 1;
+            size_t length_bytes = 0;
+            if (token == 0xD9 || token == 0xC4) {
+                length_bytes = 1;
+            } else if (token == 0xDA || token == 0xC5) {
+                length_bytes = 2;
+            } else if (token == 0xDB || token == 0xC6) {
+                length_bytes = 4;
+            }
+            size_t length = token & 0x1F;
+            if (length_bytes != 0) {
+                uint64_t parsed = 0;
+                size_t length_offset = start + 1;
+                if (!readUInt(raw, length_offset, length_bytes, parsed) ||
+                    parsed > std::numeric_limits<size_t>::max()) {
+                    return false;
+                }
+                header += length_bytes;
+                length = static_cast<size_t>(parsed);
+            }
+            if (header > offset - start || length > offset - start - header) {
+                return false;
+            }
+            value.type = MsgPackType::String;
+            value.val = raw.substr(start + header, length);
+            return true;
+        }
+        if (token <= 0x7F || token >= 0xE0) {
+            value.type = MsgPackType::Integer;
+            value.val = raw.substr(start, 1);
+            return true;
+        }
+        if (token == 0xC0) {
+            value.type = MsgPackType::Null;
+            value.val = {};
+            return true;
+        }
+        if (token == 0xC2 || token == 0xC3) {
             static const char kFalseByte = 0x00;
             static const char kTrueByte = 0x01;
-            elem.type = MsgPackType::Boolean;
-            elem.val = std::string_view(*ptr == 0xC3 ? &kTrueByte : &kFalseByte, 1);
-            ptr++;
-        } else if ((*ptr & 0xF0) == 0x80) {
-            elem.type = MsgPackType::Map;
-            const uint8_t* start_map = ptr;
-            size_t inner = *ptr & 0x0F; ptr++;
-            for (size_t j = 0; j < inner * 2; ++j) {
-                if ((*ptr & 0xE0) == 0xA0) ptr += ((*ptr & 0x1F) + 1);
-                else ptr++;
-            }
-            elem.val = std::string_view(reinterpret_cast<const char*>(start_map), ptr - start_map);
+            value.type = MsgPackType::Boolean;
+            value.val = std::string_view(
+                token == 0xC3 ? &kTrueByte : &kFalseByte, 1);
+            return true;
         }
-        frame.elements[frame.count++] = elem;
+        if (token == 0xCA || token == 0xCB) {
+            value.type = MsgPackType::Float;
+            value.val = raw.substr(start + 1, token == 0xCA ? 4 : 8);
+            return true;
+        }
+        if (token == 0xCC || token == 0xCD || token == 0xCE ||
+            token == 0xCF || token == 0xD0 || token == 0xD1 ||
+            token == 0xD2 || token == 0xD3) {
+            value.type = MsgPackType::Integer;
+            value.val = raw.substr(start + 1,
+                token == 0xCC || token == 0xD0 ? 1 :
+                token == 0xCD || token == 0xD1 ? 2 :
+                token == 0xCE || token == 0xD2 ? 4 : 8);
+            return true;
+        }
+        if ((token & 0xF0) == 0x80 || (token & 0xF0) == 0x90 ||
+            token == 0xDC || token == 0xDD || token == 0xDE ||
+            token == 0xDF) {
+            value.type = (token & 0xF0) == 0x80 ||
+                token == 0xDE || token == 0xDF
+                ? MsgPackType::Map : MsgPackType::Array;
+            value.val = raw.substr(start, offset - start);
+            return true;
+        }
+        return false;
     }
+
+    static bool findMapValue(std::string_view raw, std::string_view key,
+        MsgPackElement& value) {
+        size_t offset = 0;
+        size_t count = 0;
+        if (!readContainerHeader(raw, offset, true, count)) {
+            return false;
+        }
+        for (size_t i = 0; i < count; ++i) {
+            MsgPackElement candidate_key;
+            if (!readValue(raw, offset, candidate_key) ||
+                candidate_key.type != MsgPackType::String ||
+                !readValue(raw, offset, value)) {
+                return false;
+            }
+            if (candidate_key.val == key) {
+                value.key = candidate_key.val;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static bool findArrayValue(std::string_view raw, size_t index,
+        MsgPackElement& value) {
+        size_t offset = 0;
+        size_t count = 0;
+        if (!readContainerHeader(raw, offset, false, count) ||
+            index >= count) {
+            return false;
+        }
+        for (size_t i = 0; i <= index; ++i) {
+            if (!readValue(raw, offset, value)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static bool containerLength(std::string_view raw, bool map,
+        size_t& count) {
+        size_t offset = 0;
+        return readContainerHeader(raw, offset, map, count);
+    }
+
+    template <typename Visitor>
+    static bool forEachMap(std::string_view raw, Visitor&& visitor) {
+        size_t offset = 0;
+        size_t count = 0;
+        if (!readContainerHeader(raw, offset, true, count)) {
+            return false;
+        }
+        for (size_t i = 0; i < count; ++i) {
+            MsgPackElement key;
+            MsgPackElement value;
+            if (!readValue(raw, offset, key) ||
+                key.type != MsgPackType::String ||
+                !readValue(raw, offset, value)) {
+                return false;
+            }
+            value.key = key.val;
+            visitor(value);
+        }
+        return true;
+    }
+
+    template <typename Visitor>
+    static bool forEachArray(std::string_view raw, Visitor&& visitor) {
+        size_t offset = 0;
+        size_t count = 0;
+        if (!readContainerHeader(raw, offset, false, count)) {
+            return false;
+        }
+        for (size_t i = 0; i < count; ++i) {
+            MsgPackElement value;
+            if (!readValue(raw, offset, value)) {
+                return false;
+            }
+            visitor(value);
+        }
+        return true;
+    }
+};
+
+static inline StackLogFrame parse_msgpack_map_zero_copy(
+    std::string_view raw_buffer) {
+    StackLogFrame frame;
+    MsgPackWalker::forEachMap(raw_buffer,
+        [&frame](const MsgPackElement& value) {
+            if (frame.count < MAX_FIELDS_PER_LOG) {
+                frame.elements[frame.count++] = value;
+            }
+        });
     return frame;
 }
 

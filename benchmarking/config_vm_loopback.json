@@ -57,13 +57,233 @@
                                         "equals": "ok"
                                 }
                         }
-                }
+                },
+		"drop_debug_logs": {
+			"type": "filter",
+			"inputs": ["otel_in.logs"],
+			"condition": ".severity != \"DEBUG\" && exists(.\"service.name\")"
+		},
+		"drop_debug_logs_debug": {
+			"type": "filter",
+			"inputs": ["otel_in.logs"],
+			"condition": ".severity == \"DEBUG\" && exists(.\"service.name\")"
+		},
+		"shape_metrics": {
+			"type": "remap",
+			"inputs":["otel_in.metrics"],
+			"source":"payload = parse_json!(.payload)\nmetric = payload.scopeMetrics[0].metrics[0]\n.extracted_metric_name = metric.name\ngauge_data_point = metric.gauge.dataPoints[0].asDouble ?? metric.gauge.dataPoints[0].asInt\n.message = .extracted_metric_name + \" \" + (to_string(gauge_data_point) ?? \"unknown\")\ndel(.payload)\ndel(.\"service.name\")\ndel(.environment)\ndel(.metric_name)\ndel(.extracted_metric_name)",
+			"drop_on_error":true,
+			"reroute_dropped":true
+		},
+		"shape_logs": {
+			"type": "remap",
+			"inputs": ["drop_debug_logs", "drop_debug_logs_debug"],
+			"source": ".service = del(.\"service.name\")\n.is_error = .severity == \"ERROR\" || .severity == \"FATAL\"\n.is_trace = .severity == \"TRACE\"\n.is_debug = .severity == \"DEBUG\"\n.is_warn = .severity == \"WARN\"\n.body_bytes = length(string!(.log_body))\ndel(.payload)",
+			"drop_on_error": true,
+			"reroute_dropped": true
+		},
+		"logs_by_severity": {
+			"type": "route",
+			"inputs": ["shape_logs"],
+			"route": {
+				"errors": ".is_error == true",
+				"traces": ".is_trace == true",
+				"debugs": ".is_debug == true",
+				"warns": ".is_warn == true",
+				"fatal": ".is_fat == true"
+			}
+		},
+		"limit_routine_logs_unmatched": {
+			"type": "throttle",
+			"inputs": ["logs_by_severity._unmatched"],
+			"threshold": 1000,
+			"window_secs": 1,
+			"key_field": "{{ service }}"
+		},
+		"limit_routine_logs_unmatched_filtered":{
+			"type":"remap",
+			"inputs":["limit_routine_logs_unmatched"],
+			"source":"del(.is_info1)\ndel(.is_trace1)\ndel(.is_error1)\ndel(.is_debug1)\ndel(.is_warn)"
+		},
+		"limit_routine_logs_trace": {
+			"type": "throttle",
+			"inputs": ["logs_by_severity.traces"],
+			"threshold": 1000,
+			"window_secs": 1,
+			"key_field": "{{ service }}"
+		},
+		"limit_routine_logs_debug": {
+			"type": "throttle",
+			"inputs": ["logs_by_severity.debugs"],
+			"threshold": 1000,
+			"window_secs": 1,
+			"key_field": "{{ service }}"
+		},
+		"limit_routine_logs_warn": {
+			"type": "throttle",
+			"inputs": ["logs_by_severity.warns"],
+			"threshold": 1000,
+			"window_secs": 1,
+			"key_field": "{{ service }}"
+		},
+		"limit_routine_logs_error": {
+			"type": "throttle",
+			"inputs": ["logs_by_severity.errors"],
+			"threshold": 1000000,
+			"window_secs": 1,
+			"key_field": "{{ service }}"
+		},
+		"limit_routine_logs_fatal": {
+			"type": "throttle",
+			"inputs": ["logs_by_severity.fatal"],
+			"threshold": 1000,
+			"window_secs": 1,
+			"key_field": "{{ service }}"
+		},
+		"sample_traces": {
+			"type": "sample",
+			"inputs": ["otel_in.traces"],
+			"ratio": 0.1,
+			"exclude": {
+				"field": "status",
+				"equals": "ERROR"
+			}
+		}
         },
 	"sinks":{
-		"clickhouse_otel":{
+		"clickhouse_otel_sample_metrics":{
 			"type":"clickhouse",
-			"inputs":["otel_in.traces"],
-			"database_table":"events",
+			"inputs":["shape_metrics"],
+			"database_table":"metrics",
+			"mode":"raw_text",
+			"host":"127.0.0.1",
+			"port":9000,
+			"dbname":"events",
+			"username":"default",
+			"password":"default",
+			"columns":[
+				{"source":"message","target_column":"payload","type":"string"}
+			],
+			"max_rows_per_insert":10000,
+			"max_batch_rows":1000000,
+			"max_batch_bytes":10485760,
+			"backpressure_pause_rows":1000000,
+			"backpressure_resume_rows":400000,
+			"backpressure_pause_bytes":209715200,
+			"backpressure_resume_bytes":104857600
+		},
+		"clickhouse_otel_sample_traces":{
+			"type":"clickhouse",
+			"inputs":["sample_traces"],
+			"database_table":"sample_traces",
+			"mode":"raw_text",
+			"host":"127.0.0.1",
+			"port":9000,
+			"dbname":"events",
+			"username":"default",
+			"password":"default",
+			"max_rows_per_insert":10000,
+			"max_batch_rows":1000000,
+			"max_batch_bytes":10485760,
+			"backpressure_pause_rows":1000000,
+			"backpressure_resume_rows":400000,
+			"backpressure_pause_bytes":209715200,
+			"backpressure_resume_bytes":104857600
+		},
+		"clickhouse_otel_limit_routine_logs_unmatched":{
+			"type":"clickhouse",
+			"inputs":["limit_routine_logs_unmatched_filtered"],
+			"database_table":"limit_routine_logs_unmatched_filtered",
+			"mode":"raw_text",
+			"host":"127.0.0.1",
+			"port":9000,
+			"dbname":"events",
+			"username":"default",
+			"password":"default",
+			"max_rows_per_insert":10000,
+			"max_batch_rows":1000000,
+			"max_batch_bytes":10485760,
+			"backpressure_pause_rows":1000000,
+			"backpressure_resume_rows":400000,
+			"backpressure_pause_bytes":209715200,
+			"backpressure_resume_bytes":104857600
+		},
+		"clickhouse_otel_limit_routine_logs_trace":{
+			"type":"clickhouse",
+			"inputs":["limit_routine_logs_trace"],
+			"database_table":"limit_routine_logs_trace",
+			"mode":"raw_text",
+			"host":"127.0.0.1",
+			"port":9000,
+			"dbname":"events",
+			"username":"default",
+			"password":"default",
+			"max_rows_per_insert":10000,
+			"max_batch_rows":1000000,
+			"max_batch_bytes":10485760,
+			"backpressure_pause_rows":1000000,
+			"backpressure_resume_rows":400000,
+			"backpressure_pause_bytes":209715200,
+			"backpressure_resume_bytes":104857600
+		},
+		"clickhouse_otel_limit_routine_logs_debug":{
+			"type":"clickhouse",
+			"inputs":["limit_routine_logs_debug"],
+			"database_table":"limit_routine_logs_debug",
+			"mode":"raw_text",
+			"host":"127.0.0.1",
+			"port":9000,
+			"dbname":"events",
+			"username":"default",
+			"password":"default",
+			"max_rows_per_insert":10000,
+			"max_batch_rows":1000000,
+			"max_batch_bytes":10485760,
+			"backpressure_pause_rows":1000000,
+			"backpressure_resume_rows":400000,
+			"backpressure_pause_bytes":209715200,
+			"backpressure_resume_bytes":104857600
+		},
+		"clickhouse_otel_limit_routine_logs_warn":{
+			"type":"clickhouse",
+			"inputs":["limit_routine_logs_warn"],
+			"database_table":"limit_routine_logs_warn",
+			"mode":"raw_text",
+			"host":"127.0.0.1",
+			"port":9000,
+			"dbname":"events",
+			"username":"default",
+			"password":"default",
+			"max_rows_per_insert":10000,
+			"max_batch_rows":1000000,
+			"max_batch_bytes":10485760,
+			"backpressure_pause_rows":1000000,
+			"backpressure_resume_rows":400000,
+			"backpressure_pause_bytes":209715200,
+			"backpressure_resume_bytes":104857600
+		},
+		"clickhouse_otel_limit_routine_logs_error":{
+			"type":"clickhouse",
+			"inputs":["limit_routine_logs_error"],
+			"database_table":"limit_routine_logs_error",
+			"mode":"raw_text",
+			"host":"127.0.0.1",
+			"port":9000,
+			"dbname":"events",
+			"username":"default",
+			"password":"default",
+			"max_rows_per_insert":10000,
+			"max_batch_rows":1000000,
+			"max_batch_bytes":10485760,
+			"backpressure_pause_rows":1000000,
+			"backpressure_resume_rows":400000,
+			"backpressure_pause_bytes":209715200,
+			"backpressure_resume_bytes":104857600
+		},
+		"clickhouse_otel_limit_routine_logs_fatal":{
+			"type":"clickhouse",
+			"inputs":["limit_routine_logs_fatal"],
+			"database_table":"limit_routine_logs_fatal",
 			"mode":"raw_text",
 			"host":"127.0.0.1",
 			"port":9000,

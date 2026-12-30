@@ -21,7 +21,13 @@ include_directories(
 )
 link_directories(nghttp2/lib/.libs)
 
+set(RAPID_INGESTOR_TRANSFORM_SOURCES
+	src/rapid_ingestor_vrl.cc
+	src/rapid_ingestor_transforms.cc
+)
+
 set(RAPID_INGESTOR_CORE_SOURCES
+	${RAPID_INGESTOR_TRANSFORM_SOURCES}
 	src/rapid_ingestor_pipeline.cc
 	src/rapid_ingestor_listener.cc
 	src/rapid_ingestor_forward_protocol.cc
@@ -88,6 +94,7 @@ add_test(NAME pipeline_router_factory_test
         COMMAND pipeline_router_factory_test)
 
 add_executable(config_pipeline_test
+        ${RAPID_INGESTOR_TRANSFORM_SOURCES}
         tests/config_pipeline_test.cc)
 target_include_directories(config_pipeline_test PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}
@@ -101,6 +108,7 @@ add_test(NAME config_pipeline_test
         COMMAND config_pipeline_test)
 
 add_executable(metrics_config_test
+        ${RAPID_INGESTOR_TRANSFORM_SOURCES}
         tests/metrics_config_test.cc)
 target_include_directories(metrics_config_test PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}
@@ -160,3 +168,16 @@ target_compile_definitions(spill_queue_test PRIVATE
         SEASTAR_SCHEDULING_GROUPS_COUNT=16)
 target_link_libraries(spill_queue_test PRIVATE Seastar::seastar)
 add_test(NAME spill_queue_test COMMAND spill_queue_test)
+
+add_executable(transforms_test
+        ${RAPID_INGESTOR_TRANSFORM_SOURCES}
+        tests/transforms_test.cc)
+target_include_directories(transforms_test PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/seastar/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/json/include)
+target_compile_definitions(transforms_test PRIVATE
+        SEASTAR_SSTRING SEASTAR_HEAPPROF
+        SEASTAR_SCHEDULING_GROUPS_COUNT=16)
+target_link_libraries(transforms_test PRIVATE Seastar::seastar)
+add_test(NAME transforms_test COMMAND transforms_test)

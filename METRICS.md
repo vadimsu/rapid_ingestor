@@ -61,8 +61,9 @@ rapid_ingestor_component_<component-id>_dispatched_total{shard="0"} 42
 | `rapid_ingestor_component_<component-id>_disconnects_total` | counter | sources | Connections that completed or disconnected. |
 | `rapid_ingestor_component_<component-id>_unparsed_bytes` | gauge | sources | Bytes currently retained by the parser while waiting for a complete message. |
 | `rapid_ingestor_component_<component-id>_records_received_total` | counter | transforms and routes | Records entering the transform or route. |
-| `rapid_ingestor_component_<component-id>_records_matched_total` | counter | filters and routes | Records matching a filter predicate or route branch. |
-| `rapid_ingestor_component_<component-id>_records_dropped_total` | counter | filters and routes | Records rejected by a filter or by all route branches. |
+| `rapid_ingestor_component_<component-id>_records_matched_total` | counter | transforms | Records matching a filter condition or route branch, remapped successfully, sampled, or admitted by a throttle. |
+| `rapid_ingestor_component_<component-id>_records_dropped_total` | counter | transforms | Records rejected by a filter, matching no route with no `_unmatched` consumer, dropped by a remap (including those rerouted to `dropped`), or discarded by a sample or throttle. |
+| `rapid_ingestor_component_<component-id>_processing_errors_total` | counter | transforms | Records whose `remap` program failed at runtime, whether dropped or forwarded unmodified. |
 | `rapid_ingestor_component_<component-id>_records_emitted_total` | counter | every included component | Records emitted along downstream edges. |
 | `rapid_ingestor_component_<component-id>_rows_inserted_total` | counter | ClickHouse sinks | Rows acknowledged by ClickHouse. |
 | `rapid_ingestor_component_<component-id>_rows_accepted_total` | counter | ClickHouse sinks | Rows accepted by the sink into its pending buffer. |
