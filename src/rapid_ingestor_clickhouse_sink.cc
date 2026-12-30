@@ -9,7 +9,6 @@
 #include <seastar/core/smp.hh>
 #include <seastar/core/with_timeout.hh>
 #include <seastar/util/defer.hh>
-#include "nlohmann/json.hpp"
 
 namespace RapidIngestor {
 
@@ -142,17 +141,6 @@ inline void appendChar(std::string& out, char value) {
 	out.push_back(value);
 }
 
-inline void encodeOpaqueAsJson(std::string& out, std::string_view raw) {
-	const auto* begin = reinterpret_cast<const uint8_t*>(raw.data());
-	const auto* end = begin + raw.size();
-	const auto value = nlohmann::json::from_msgpack(begin, end, true, false);
-	if (value.is_discarded()) {
-		out += "null";
-	} else {
-		out += value.dump();
-	}
-}
-
 // Renders one field's value as JSON, recursing into nested maps (captured by
 // parse_msgpack_map_zero_copy() as a raw, not-yet-decoded msgpack span).
 inline void encodeValueAsJson(std::string& out, const MsgPackElement& elem) {
@@ -170,20 +158,31 @@ inline void encodeValueAsJson(std::string& out, const MsgPackElement& elem) {
 		}
 		case MsgPackType::Map: {
 			detail::appendChar(out, '{');
-			StackLogFrame nested = parse_msgpack_map_zero_copy(elem.val);
-			for (size_t i = 0; i < nested.count; ++i) {
-				if (i) detail::appendChar(out, ',');
+			bool first = true;
+			MsgPackWalker::forEachMap(elem.val,
+				[&](const MsgPackElement& child) {
+				if (!first) detail::appendChar(out, ',');
+				first = false;
 				detail::appendChar(out, '"');
-				jsonEscapeInto(out, nested.elements[i].key);
+				jsonEscapeInto(out, child.key);
 				out += "\":";
-				encodeValueAsJson(out, nested.elements[i]);
-			}
+				encodeValueAsJson(out, child);
+			});
 			detail::appendChar(out, '}');
 			break;
 		}
-		case MsgPackType::Array:
-			encodeOpaqueAsJson(out, elem.val);
+		case MsgPackType::Array: {
+			detail::appendChar(out, '[');
+			bool first = true;
+			MsgPackWalker::forEachArray(elem.val,
+				[&](const MsgPackElement& child) {
+				if (!first) detail::appendChar(out, ',');
+				first = false;
+				encodeValueAsJson(out, child);
+			});
+			detail::appendChar(out, ']');
 			break;
+		}
 		case MsgPackType::Boolean:
 			out += (!elem.val.empty() && elem.val[0] != 0) ? "true" : "false";
 			break;
@@ -217,18 +216,20 @@ inline void encodeValueAsFlatText(std::string& out, const MsgPackElement& elem) 
 		}
 		case MsgPackType::Map: {
 			detail::appendChar(out, '{');
-			StackLogFrame nested = parse_msgpack_map_zero_copy(elem.val);
-			for (size_t i = 0; i < nested.count; ++i) {
-				if (i) appendChar(out, ';');
-				out.append(nested.elements[i].key.data(), nested.elements[i].key.size());
+			bool first = true;
+			MsgPackWalker::forEachMap(elem.val,
+				[&](const MsgPackElement& child) {
+				if (!first) appendChar(out, ';');
+				first = false;
+				out.append(child.key.data(), child.key.size());
 				appendChar(out, '=');
-				encodeValueAsFlatText(out, nested.elements[i]);
-			}
+				encodeValueAsFlatText(out, child);
+			});
 			appendChar(out, '}');
 			break;
 		}
 		case MsgPackType::Array:
-			encodeOpaqueAsJson(out, elem.val);
+			encodeValueAsJson(out, elem);
 			break;
 		case MsgPackType::Boolean:
 			out += (!elem.val.empty() && elem.val[0] != 0) ? "true" : "false";

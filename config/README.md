@@ -493,85 +493,119 @@ Like the source `rate_limit_bytes_per_second`, the limit is enforced
 independently on each shard: with `N` shards receiving traffic for a key, up
 to `N * threshold` records per window can pass.
 
-### VRL subset reference
+### VRL subset and Vector compatibility
 
-Syntax:
+`rapid_ingestor` implements a deliberately small, compiled subset of the
+[Vector Remap Language (VRL)](https://vector.dev/docs/reference/vrl/).
+The tables below are the authoritative list for this implementation. A
+function or construct in Vector's reference that is not listed as supported
+here is rejected during VRL compilation; this is not a promise that the
+full Vector language is accepted.
 
-| Construct | Example |
+#### Supported language features
+
+| Feature | Supported form | Restrictions in `rapid_ingestor` |
+|---|---|---|
+| Event fields | `.status`, `."service.name"`, `.kubernetes.namespace` | Fields stored in the event are top-level. Nested maps can be read, but only top-level event fields can be assigned or deleted. |
+| Array reads | `.scopeMetrics[0].metrics[0]` | Numeric, non-negative indexes only. Indexed assignment and deletion are not supported. |
+| Local variables | `payload = parse_json!(.payload)` | Locals are scoped to one program execution and never become event fields. Nested local assignment is not supported. |
+| Literals | Strings, raw strings, integers, floats, booleans, `null` | Array literals are not supported. Object literals are supported only on the right side of root assignment (`. = { ... }`). |
+| Comparisons | `==`, `!=`, `<`, `<=`, `>`, `>=` | Ordering requires two numbers or two strings. Integers and floats compare numerically. |
+| Logic | `&&`, `\|\|`, `!` | `&&`, `\|\|`, and `!` require boolean operands. |
+| Arithmetic | `+`, `-`, `*`, `/` | `+` adds numbers or concatenates strings. `/` always returns a float and fails on division by zero. |
+| Error coalescing | `to_int(.n) ?? 0` | `null` and `false` on the left cause the right side to be evaluated. Runtime errors are also recoverable by `??`. |
+| Assignment | `.field = expression` | Only top-level event fields can be assigned. |
+| Root assignment | `. = { "key": expression, ... }` | Replaces the event with the listed fields; the root cannot be read as an expression. |
+| Object merge | `left \| right`, `. \|= right` | Both operands must be maps. Merge is shallow and right-hand keys win. `\|=` supports the event root or a top-level map field. |
+| Conditionals | `if condition { ... } else { ... }` | Conditions must evaluate to boolean. |
+| Blocks | `{ ...; ... }` | Statements return the value of the last expression. |
+| Abort | `abort` | `remap.drop_on_abort` controls whether the original record is dropped or forwarded. |
+| Separators | Newlines or `;` | Both separate statements. |
+| Comments | `# comment` | Comments continue to the end of the line. |
+| Function calls | Positional and named arguments | Optional arguments can be supplied by name. The parser supports up to five function arguments. |
+
+Operator precedence, from lowest to highest, is:
+`??`, object merge (`|`), `&&`/`||`, equality, ordering, `+`/`-`,
+`*`/`/`, and `!`. `&&` and `||` share one precedence level and associate
+left-to-right, so `a || b && c` means `(a || b) && c`; use parentheses when
+mixing them.
+
+#### Supported functions
+
+| Category | Functions | Restrictions |
+|---|---|---|
+| Field access | `exists(.field)`, `del(.field)` | `exists` reads event field paths. `del` removes top-level fields only; deleting nested paths or local values is unsupported. |
+| Scalar conversion | `to_int(v)`, `to_float(v)`, `to_bool(v)`, `to_string(v)` | `to_int`/`to_float` parse strings and numeric values. `to_bool` accepts `true`/`t`/`yes`/`y`, `false`/`f`/`no`/`n` case-insensitively, and integers. Maps and arrays cannot be converted to scalars. |
+| Type assertions | `int(v)`, `float(v)`, `bool(v)`, `string(v)` | Return the value only when it already has the requested type; otherwise fail. |
+| Type predicates | `is_null(v)`, `is_string(v)`, `is_integer(v)`, `is_float(v)`, `is_boolean(v)` | Return a boolean type test. |
+| Case conversion | `downcase(v)`, `upcase(v)` | ASCII case conversion; requires a string. |
+| String search | `contains(v, s)`, `starts_with(v, s)`, `ends_with(v, s)` | Requires strings. Optional `case_sensitive: false` uses ASCII case folding. |
+| String length | `length(v)`, `strlen(v)` | String byte length and UTF-8 code-point length. Unlike current Vector, these functions do not count map or array elements. |
+| JSON parsing | `parse_json(v)` | Parses a string into a scalar, map, or array. This subset supports only the `value` argument; Vector's optional `max_depth` and `lossy` parameters are not implemented. |
+| Key-value parsing | `parse_key_value(v, key_value_delimiter, field_delimiter, whitespace, accept_standalone_key)` | Logfmt-style parsing. Defaults are `"="`, `" "`, `"lenient"`, and `true`. Values remain strings; duplicate values become arrays; standalone keys become `true`. |
+
+The `!` suffix is accepted for Vector-compatible source syntax, for example
+`to_int!(.n)` or `parse_json!(.payload)`. This implementation does not encode
+fallibility separately in the compiled function node: `f(v)` and `f!(v)` have
+the same runtime behavior here.
+
+#### Runtime and transform restrictions
+
+These are important differences from full Vector VRL:
+
+- **Fallibility:** Vector normally rejects an unhandled fallible expression at
+  compile time. `rapid_ingestor` compiles it and reports the runtime error
+  instead. In `remap`, `drop_on_error` decides whether the original record is
+  dropped or forwarded; `filter`/`route` conditions treat runtime errors as
+  non-matches.
+- **Record model:** An event has at most 32 top-level fields. Field values can
+  be scalar, map, or array, but the event itself remains a flat top-level
+  field frame.
+- **Path mutation:** Reads support nested maps and numeric array indexes.
+  Assignments and deletions support only top-level event fields. Local
+  variables cannot be mutated through nested paths.
+- **Objects and arrays:** Parsed maps and arrays are supported, but array
+  literals and general object literals are not. Root object projection is the
+  exception: `. = { ... }`.
+- **Object merge:** `|` and `|=` are shallow map operations. They do not
+  concatenate strings or merge nested maps recursively. For string output use
+  assignment and explicit conversion, for example:
+  `.message = .name + " " + to_string(.value)`.
+- **Memory/lifetime:** Values read from records are views into the input.
+  Nested map and array reads walk the encoded MessagePack span without
+  materializing the whole container. Values created by conversions, parsing,
+  and object merges use the transform arena; `parse_json` still uses a JSON
+  decoder while constructing its result.
+- **Option validation:** Built-in `remap`, `sample`, and `throttle` transforms
+  reject unknown options rather than silently ignoring them. `remap` does not
+  support Vector's `file` or `timezone` options.
+- **Sampling/throttling:** `sample` uses a repository-specific key hash, so
+  the exact kept key set differs from Vector even when the proportion matches.
+  `throttle` is enforced independently on each shard rather than
+  process-wide, and `key_field` supports only `{{ field }}` substitution.
+
+#### Vector features not implemented yet
+
+The following are common Vector VRL capabilities that are intentionally
+outside this subset. This list is grouped by feature family; the supported
+function table above is exhaustive.
+
+| Vector feature family | Examples not supported here |
 |---|---|
-| Field path | `.status`, `."service.name"`, `.kubernetes.namespace` |
-| Array index path | `.scopeMetrics[0].metrics[0]` |
-| Literals | `"text"`, `s'raw text'`, `42`, `-1.5`, `true`, `false`, `null` |
-| Comparison | `==` `!=` `<` `<=` `>` `>=` |
-| Logic | `&&` `\|\|` `!` |
-| Object merge | `left \| right`, `left \|= right` |
-| Arithmetic | `+` `-` `*` `/` (`+` also concatenates strings) |
-| Error coalescing | `to_int(.n) ?? 0` |
-| Assignment | `.field = expression` |
-| Local variable | `parsed = parse_json!(.payload)` |
-| Root assignment | `. = { "key": expression, ... }` |
-| Conditional | `if a { ... } else if b { ... } else { ... }` |
-| Abort | `abort` |
-| Grouping, blocks | `( ... )`, `{ ...; ... }` |
-| Statement separators | newline or `;` |
-| Comments | `# to end of line` |
+| Array/object construction and manipulation | Array literals, `append`, `push`, `pop`, `range`, `zip`, `get`, `set`, `keys`, `values`, `merge()` function, `flatten`, `unflatten`, `unique`, `sort`, `compact`, `map_keys`, `map_values` |
+| String manipulation | `split`, `join`, `replace`, `slice`, `strip_whitespace`, truncation helpers, formatting helpers, regular expressions |
+| Parsing and codecs | `parse_regex`, `parse_grok`, `parse_csv`, `parse_syslog`, `parse_url`, `parse_xml`, `parse_duration`, `parse_size`, `parse_timestamp`, `parse_nginx_log`, `parse_apache_log`, and other parsers not listed above |
+| Time and numeric libraries | Timestamp construction/formatting, `now`, date arithmetic, advanced math and statistics functions |
+| Encoding, hashing, and cryptography | Base16/base64 codecs, URL codecs, JSON encoding helpers, hashes, encryption, compression, and related codec functions |
+| Iteration and closures | `for_each`, `map`, `filter`, user-defined functions, closures, unbounded loops, and recursive functions |
+| Metadata and error plumbing | `%` metadata paths, `return`, error-capturing assignment such as `.value, err = ...`, and Vector metadata fields |
+| Vector-specific integrations | Enrichment tables, secrets, namespaces, event fan-out from root arrays, and other runtime facilities outside this collector |
 
-Operator precedence, lowest to highest, is VRL's: `??`, then `&&` and `||`
-(one level, left to right), then `==` `!=`, then `<` `<=` `>` `>=`, then
-`+` `-`, then `*` `/`, then `!`. Because `&&` and `||` share a level,
-`a || b && c` means `(a || b) && c`; use parentheses when mixing them.
-
-Functions:
-
-| Function | Result |
-|---|---|
-| `exists(.field)` | Whether the field is present. |
-| `del(.field)` | Removes a top-level field and returns its value (`null` if absent). |
-| `to_int(v)`, `to_float(v)`, `to_bool(v)`, `to_string(v)` | Converts between scalar types. Fails for a string that does not parse and for maps and arrays. `null` converts to `0`, `0.0`, `false`, `""`. `to_bool` accepts `true`/`t`/`yes`/`y`, `false`/`f`/`no`/`n` in any case, and integers. |
-| `int(v)`, `float(v)`, `bool(v)`, `string(v)` | Returns `v` if it has that type, otherwise fails. |
-| `is_null(v)`, `is_string(v)`, `is_integer(v)`, `is_float(v)`, `is_boolean(v)` | Type test. |
-| `downcase(v)`, `upcase(v)` | Case conversion (ASCII). |
-| `contains(v, s)`, `starts_with(v, s)`, `ends_with(v, s)` | Substring tests. Each takes an optional `case_sensitive: false` (ASCII). |
-| `length(v)`, `strlen(v)` | String length in bytes, and in UTF-8 characters. |
-| `parse_json(v)` | Parses a JSON string into a scalar, map, or array. |
-| `parse_key_value(v, key_value_delimiter, field_delimiter, whitespace, accept_standalone_key)` | Parses logfmt-style key-value text into a map. Values remain strings; duplicate values become arrays. Defaults are `"="`, `" "`, `"lenient"`, and `true`. |
-
-A function may be written with `!` (`to_int!(.n)`), as VRL requires for a
-call that can fail.
-
-Type rules follow VRL: `==` and `!=` accept any types and compare integers
-with floats numerically; ordering requires two numbers or two strings; `/`
-always yields a float and fails on a zero divisor; `!` and `if` require a
-boolean; `a || b` yields `b` when `a` is `null` or `false`.
-
-Differences from Vector:
-
-- Vector refuses to compile a program with an unhandled fallible expression.
-  Here it compiles, and a runtime error ends the program exactly as a failing
-  `!` call would. Every program Vector accepts within this subset behaves the
-  same; some programs Vector rejects are accepted.
-- Records are flat. Only top-level fields can be assigned or deleted. Local
-  variables can hold intermediate scalar, map, and array values without
-  adding fields to the record. A nested path such as
-  `.kubernetes.namespace` can be read when the field is a map, and parsed
-  maps/arrays support numeric indexes.
-- A record holds at most 32 fields; adding a 33rd is a runtime error.
-- Not supported, and rejected at configuration time: array literals, object
-  literals other than `. = { ... }`, regular expression and timestamp
-  literals, string templates, closures, `return`, error-capturing assignment
-  (`.a, err = ...`), metadata paths (`%`), and functions not listed above.
-- Object merge is shallow: both operands must be maps, and keys from the
-  right-hand map replace keys with the same name on the left. `|=` updates
-  the event root or a top-level map field in place.
-- `remap`: dropped records are not annotated with `metadata.dropped`; the
-  `file` and `timezone` options are not supported.
-- `sample`: `ratio_field`, `rate_field`, and `group_by` are not supported.
-  The key hash is not Vector's, so the set of kept keys differs while the
-  kept proportion is the same.
-- `throttle`: enforced per shard rather than process-wide; `key_field`
-  supports `{{ field }}` substitution only.
-- `remap`, `sample`, and `throttle` reject unknown options rather than
-  ignoring them.
+Unknown functions and unsupported syntax fail configuration compilation with a
+component path and source position. The upstream
+[Vector VRL reference](https://vector.dev/docs/reference/vrl/) remains the
+reference for semantics and for the list of capabilities that may be added
+in future.
 
 ## Sinks
 

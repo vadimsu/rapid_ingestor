@@ -254,6 +254,27 @@ void test_parsing_functions() {
 		CHECK(parsed && parsed->type == MsgPackType::Array);
 	}
 	{
+		json large = json::object();
+		json values = json::array();
+		for (int i = 0; i < 40; ++i) {
+			large["key" + std::to_string(i)] = i;
+			values.push_back(i);
+		}
+		Record record;
+		record.text("json_value", large.dump())
+			.text("array_value", values.dump());
+		Vrl::Arena arena;
+		auto frame = record.frame;
+		CHECK(remap(
+			".parsed = parse_json!(.json_value)\n"
+			".selected = .parsed.key39\n"
+			".array = parse_json!(.array_value)\n"
+			".array_selected = .array[39]",
+			frame, arena) == Vrl::Outcome::Ok);
+		CHECK(is_integer(frame, "selected", 39));
+		CHECK(is_integer(frame, "array_selected", 39));
+	}
+	{
 		Record record;
 		record.text("key_value",
 			R"(name="api service" count=4 tag=one tag=two flag)");
@@ -376,6 +397,24 @@ void test_object_merge() {
 			CHECK(is_integer(object, "right", 2));
 			CHECK(is_text(object, "shared", "right"));
 		}
+	}
+	{
+		json left = json::object();
+		for (int i = 0; i < 40; ++i) {
+			left["key" + std::to_string(i)] = i;
+		}
+		Record record;
+		record.text("left_json", left.dump())
+			.text("right_json", R"({"extra":41})");
+		Vrl::Arena arena;
+		auto frame = record.frame;
+		auto program = Vrl::Program::compile(
+			".target = parse_json!(.left_json)\n"
+			"right = parse_json!(.right_json)\n"
+			".target |= right\n"
+			".selected = .target.key39");
+		CHECK(program.run(frame, arena) == Vrl::Outcome::Ok);
+		CHECK(is_integer(frame, "selected", 39));
 	}
 	{
 		Record record;

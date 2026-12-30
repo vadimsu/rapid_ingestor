@@ -2069,8 +2069,16 @@ public:
 				return Outcome::Ok;
 			case Op::Exists: {
 				const PathRef& path = _program.paths[node.a];
-				const bool present = path.segments.size() == 1
-					? find(path) != nullptr : loadNested(path, out);
+				bool present = false;
+				if (MsgPackElement* top = find(path)) {
+					if (path.segments.size() == 1) {
+						present = true;
+					} else {
+						Value base;
+						readElement(*top, base);
+						present = loadPath(base, path, 1, out);
+					}
+				}
 				out.setBoolean(present);
 				return Outcome::Ok;
 			}
@@ -2254,6 +2262,117 @@ private:
 		return Outcome::Error;
 	}
 
+	static size_t encodedStringSize(std::string_view value) {
+		if (value.size() <= 31) {
+			return 1 + value.size();
+		}
+		if (value.size() <= std::numeric_limits<uint8_t>::max()) {
+			return 2 + value.size();
+		}
+		if (value.size() <= std::numeric_limits<uint16_t>::max()) {
+			return 3 + value.size();
+		}
+		if (value.size() <= std::numeric_limits<uint32_t>::max()) {
+			return 5 + value.size();
+		}
+		return 0;
+	}
+
+	static size_t encodedValueSize(const MsgPackElement& value) {
+		switch (value.type) {
+			case MsgPackType::String:
+				return encodedStringSize(value.val);
+			case MsgPackType::Integer:
+				return 9;
+			case MsgPackType::Float:
+				return 9;
+			case MsgPackType::Boolean:
+			case MsgPackType::Null:
+				return 1;
+			case MsgPackType::Map:
+			case MsgPackType::Array:
+				return value.val.size();
+		}
+		return 0;
+	}
+
+	static bool addSize(size_t& total, size_t value) {
+		if (value > std::numeric_limits<size_t>::max() - total) {
+			return false;
+		}
+		total += value;
+		return true;
+	}
+
+	static size_t mapHeaderSize(size_t count) {
+		if (count <= 15) {
+			return 1;
+		}
+		if (count <= std::numeric_limits<uint16_t>::max()) {
+			return 3;
+		}
+		if (count <= std::numeric_limits<uint32_t>::max()) {
+			return 5;
+		}
+		return 0;
+	}
+
+	static void writeBigEndian(char*& target, uint64_t value, size_t bytes) {
+		for (size_t i = bytes; i > 0; --i) {
+			*target++ = static_cast<char>(value >> ((i - 1) * 8));
+		}
+	}
+
+	static void writeString(char*& target, std::string_view value) {
+		if (value.size() <= 31) {
+			*target++ = static_cast<char>(0xa0 | value.size());
+		} else if (value.size() <= std::numeric_limits<uint8_t>::max()) {
+			*target++ = static_cast<char>(0xd9);
+			writeBigEndian(target, value.size(), 1);
+		} else if (value.size() <= std::numeric_limits<uint16_t>::max()) {
+			*target++ = static_cast<char>(0xda);
+			writeBigEndian(target, value.size(), 2);
+		} else {
+			*target++ = static_cast<char>(0xdb);
+			writeBigEndian(target, value.size(), 4);
+		}
+		std::memcpy(target, value.data(), value.size());
+		target += value.size();
+	}
+
+	static void writeValue(char*& target, const MsgPackElement& value) {
+		switch (value.type) {
+			case MsgPackType::String:
+				writeString(target, value.val);
+				return;
+			case MsgPackType::Integer:
+				*target++ = static_cast<char>(0xd3);
+				writeBigEndian(target, static_cast<uint64_t>(
+					value.as_int()), 8);
+				return;
+			case MsgPackType::Float: {
+				*target++ = static_cast<char>(0xcb);
+				uint64_t bits = 0;
+				const double number = value.as_float();
+				std::memcpy(&bits, &number, sizeof(bits));
+				writeBigEndian(target, bits, 8);
+				return;
+			}
+			case MsgPackType::Boolean:
+				*target++ = static_cast<char>(
+					!value.val.empty() && value.val[0] != 0 ? 0xc3 : 0xc2);
+				return;
+			case MsgPackType::Null:
+				*target++ = static_cast<char>(0xc0);
+				return;
+			case MsgPackType::Map:
+			case MsgPackType::Array:
+				std::memcpy(target, value.val.data(), value.val.size());
+				target += value.val.size();
+				return;
+		}
+	}
+
 	MsgPackElement* find(const PathRef& path) {
 		const std::string_view key = path.key;
 		MsgPackElement* elements = _frame.elements.data();
@@ -2277,27 +2396,90 @@ private:
 			right.opaque != MsgPackType::Map) {
 			return fail("object merge requires two maps");
 		}
-		try {
-			const auto* left_begin =
-				reinterpret_cast<const uint8_t*>(left.bytes.data());
-			const auto* right_begin =
-				reinterpret_cast<const uint8_t*>(right.bytes.data());
-			auto merged = nlohmann::json::from_msgpack(
-				left_begin, left_begin + left.bytes.size(), true, false);
-			auto overlay = nlohmann::json::from_msgpack(
-				right_begin, right_begin + right.bytes.size(), true, false);
-			if (merged.is_discarded() || overlay.is_discarded() ||
-				!merged.is_object() || !overlay.is_object()) {
-				return fail("object merge requires two maps");
-			}
-			for (auto& [key, value] : overlay.items()) {
-				merged[key] = std::move(value);
-			}
-			return jsonValue(merged, out);
-		} catch (const std::exception& error) {
-			return fail(fmt::format(
-				"object merge failed: {}", error.what()));
+		size_t left_count = 0;
+		size_t right_count = 0;
+		size_t total = 0;
+		bool size_ok = true;
+		const bool left_valid = MsgPackWalker::forEachMap(left.bytes,
+			[&](const MsgPackElement& value) {
+				MsgPackElement ignored;
+				if (MsgPackWalker::findMapValue(
+					right.bytes, value.key, ignored)) {
+					return;
+				}
+				++left_count;
+				const size_t key_size = encodedStringSize(value.key);
+				const size_t value_size = encodedValueSize(value);
+				if (key_size == 0 || value_size == 0 ||
+					!addSize(total, key_size) ||
+					!addSize(total, value_size)) {
+					size_ok = false;
+				}
+			});
+		if (!left_valid) {
+			return fail("object merge requires two maps");
 		}
+		if (!size_ok) {
+			return fail("object merge result is too large");
+		}
+		const bool right_valid = MsgPackWalker::forEachMap(right.bytes,
+			[&](const MsgPackElement& value) {
+				++right_count;
+				const size_t key_size = encodedStringSize(value.key);
+				const size_t value_size = encodedValueSize(value);
+				if (key_size == 0 || value_size == 0 ||
+					!addSize(total, key_size) ||
+					!addSize(total, value_size)) {
+					size_ok = false;
+				}
+			});
+		if (!right_valid) {
+			return fail("object merge requires two maps");
+		}
+		if (!size_ok) {
+			return fail("object merge result is too large");
+		}
+		if (right_count > std::numeric_limits<size_t>::max() - left_count) {
+			return fail("object merge result is too large");
+		}
+		const size_t count = left_count + right_count;
+		const size_t header_size = mapHeaderSize(count);
+		if (header_size == 0 || !addSize(total, header_size)) {
+			return fail("object merge result is too large");
+		}
+		char* target = _arena.allocate(total);
+		char* cursor = target;
+		if (count <= 15) {
+			*cursor++ = static_cast<char>(0x80 | count);
+		} else if (count <= std::numeric_limits<uint16_t>::max()) {
+			*cursor++ = static_cast<char>(0xde);
+			writeBigEndian(cursor, count, 2);
+		} else {
+			*cursor++ = static_cast<char>(0xdf);
+			writeBigEndian(cursor, count, 4);
+		}
+		bool valid = MsgPackWalker::forEachMap(left.bytes,
+			[&](const MsgPackElement& value) {
+				MsgPackElement ignored;
+				if (MsgPackWalker::findMapValue(
+					right.bytes, value.key, ignored)) {
+					return;
+				}
+				writeString(cursor, value.key);
+				writeValue(cursor, value);
+			});
+		valid = valid && MsgPackWalker::forEachMap(right.bytes,
+			[&](const MsgPackElement& value) {
+				writeString(cursor, value.key);
+				writeValue(cursor, value);
+			});
+		if (!valid || static_cast<size_t>(cursor - target) != total) {
+			return fail("object merge failed to encode");
+		}
+		out.kind = Kind::Opaque;
+		out.opaque = MsgPackType::Map;
+		out.bytes = std::string_view(target, total);
+		return Outcome::Ok;
 	}
 
 	Outcome mergeIntoFrame(const Value& right, Value& out) {
@@ -2305,25 +2487,32 @@ private:
 			right.opaque != MsgPackType::Map) {
 			return fail("object merge requires a map");
 		}
-		const StackLogFrame overlay =
-			parse_msgpack_map_zero_copy(right.bytes);
-		for (size_t i = 0; i < overlay.count; ++i) {
+		bool capacity_ok = true;
+		const bool valid = MsgPackWalker::forEachMap(right.bytes,
+			[&](const MsgPackElement& overlay) {
 			MsgPackElement* existing = nullptr;
 			for (size_t j = 0; j < _frame.count; ++j) {
 				if (sameBytes(_frame.elements[j].key,
-					overlay.elements[i].key)) {
+					overlay.key)) {
 					existing = &_frame.elements[j];
 					break;
 				}
 			}
 			if (existing) {
-				*existing = overlay.elements[i];
-				continue;
+				*existing = overlay;
+				return;
 			}
 			if (_frame.count >= MAX_FIELDS_PER_LOG) {
-				return fail("the event already holds the maximum number of fields");
+				capacity_ok = false;
+				return;
 			}
-			_frame.elements[_frame.count++] = overlay.elements[i];
+			_frame.elements[_frame.count++] = overlay;
+		});
+		if (!valid) {
+			return fail("object merge requires a valid map");
+		}
+		if (!capacity_ok) {
+			return fail("the event already holds the maximum number of fields");
 		}
 		out.setNull();
 		return Outcome::Ok;
@@ -2331,51 +2520,13 @@ private:
 
 	// A missing path reads as null; the result tells the two apart.
 	bool load(const PathRef& path, Value& out) {
-		if (path.segments.size() != 1) {
-			if (path.has_index()) {
-				return loadIndexed(path, out);
-			}
-			return loadNested(path, out);
-		}
 		const MsgPackElement* top = find(path);
 		if (!top) {
 			out.setNull();
 			return false;
 		}
-		readElement(*top, out);
-		return true;
-	}
-
-	// Walks into map fields. Kept apart from load() because decoding a
-	// nested map needs a full frame on the stack.
-	__attribute__((noinline))
-	bool loadNested(const PathRef& path, Value& out) {
-		const MsgPackElement* top = find(path);
-		if (!top) {
-			out.setNull();
-			return false;
-		}
-		MsgPackElement current = *top;
-		for (size_t i = 1; i < path.segments.size(); ++i) {
-			if (path.segments[i].is_index) {
-				out.setNull();
-				return false;
-			}
-			if (current.type != MsgPackType::Map) {
-				out.setNull();
-				return false;
-			}
-			const StackLogFrame nested =
-				parse_msgpack_map_zero_copy(current.val);
-			auto child = nested.find(path.segments[i].name);
-			if (!child) {
-				out.setNull();
-				return false;
-			}
-			current = *child;
-		}
-		readElement(current, out);
-		return true;
+		Value base = fromElement(*top);
+		return loadPath(base, path, 1, out);
 	}
 
 	bool loadLocal(uint32_t local, const PathRef& path, Value& out) {
@@ -2387,22 +2538,12 @@ private:
 			out = _locals[local];
 			return true;
 		}
-		return loadJsonPath(_locals[local], path, 0, out);
+		return loadPath(_locals[local], path, 0, out);
 	}
 
-	bool loadIndexed(const PathRef& path, Value& out) {
-		const MsgPackElement* top = find(path);
-		if (!top || (top->type != MsgPackType::Map &&
-			top->type != MsgPackType::Array)) {
-			out.setNull();
-			return false;
-		}
-		return loadJsonPath(fromElement(*top), path, 1, out);
-	}
-
-	bool loadJsonPath(const Value& base, const PathRef& path,
-		size_t start, Value& out) {
-		if (start == path.segments.size()) {
+	bool loadPath(const Value& base, const PathRef& path,
+		size_t segment, Value& out) {
+		if (segment == path.segments.size()) {
 			out = base;
 			return true;
 		}
@@ -2410,48 +2551,20 @@ private:
 			out.setNull();
 			return false;
 		}
-		const auto* begin =
-			reinterpret_cast<const uint8_t*>(base.bytes.data());
-		const auto* end = begin + base.bytes.size();
-		nlohmann::json current;
-		try {
-			current = nlohmann::json::from_msgpack(
-				begin, end, true, false);
-		} catch (const std::exception& error) {
-			fail(fmt::format(
-				"could not decode indexed path: {}", error.what()));
+		MsgPackElement child;
+		const auto& part = path.segments[segment];
+		const bool found = part.is_index
+			? MsgPackWalker::findArrayValue(
+				base.bytes, part.position, child)
+			: MsgPackWalker::findMapValue(
+				base.bytes, part.name, child);
+		if (!found) {
 			out.setNull();
 			return false;
 		}
-		if (current.is_discarded()) {
-			out.setNull();
-			return false;
-		}
-		for (size_t i = start; i < path.segments.size(); ++i) {
-			const auto& segment = path.segments[i];
-			if (segment.is_index) {
-				if (!current.is_array() ||
-					segment.position >= current.size()) {
-					out.setNull();
-					return false;
-				}
-				nlohmann::json next = current[segment.position];
-				current = std::move(next);
-				continue;
-			}
-			if (!current.is_object()) {
-				out.setNull();
-				return false;
-			}
-			auto child = current.find(segment.name);
-			if (child == current.end()) {
-				out.setNull();
-				return false;
-			}
-			nlohmann::json next = *child;
-			current = std::move(next);
-		}
-		return jsonValue(current, out) == Outcome::Ok;
+		Value next;
+		readElement(child, next);
+		return loadPath(next, path, segment + 1, out);
 	}
 
 	std::string_view wireBytes(const Value& value, uint64_t bits) {
