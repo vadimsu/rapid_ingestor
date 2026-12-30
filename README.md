@@ -62,6 +62,48 @@ launchers.
 
 ## Testing
 
+### Run all tests
+
+The top-level [run_all_tests.py](run_all_tests.py) orchestrates the repository
+test suites in dependency-safe order:
+
+1. CTest unit/regression tests
+2. ClickHouse-free OTLP integration and connection-cleanup test
+3. Full TLS/Forward/OTLP, ClickHouse batching, backpressure, and optional
+   outage/reconnect system test
+4. Transforms, batch-1/batch-2 VRL, ClickHouse exact-count, and Forward route
+   system test
+
+Run the default finite suite with:
+
+```sh
+python3 run_all_tests.py
+```
+
+Useful options include:
+
+```sh
+python3 run_all_tests.py \
+  --records 100000 \
+  --transforms-batches 20 \
+  --verbose
+```
+
+The existing system-test outage modes can be enabled through the same runner:
+
+```sh
+python3 run_all_tests.py --clickhouse-reconnect --duration 120
+python3 run_all_tests.py --clickhouse-buffer-test
+python3 run_all_tests.py --clickhouse-disk-spill-test
+```
+
+Use `--skip-ctest`, `--skip-otel-integration`, `--skip-system`, or
+`--skip-transforms` to select suites. Use repeated `--system-arg ARG` or
+`--transforms-arg ARG` options to pass an option not exposed directly by the
+orchestrator. The default runner fails fast; add `--keep-going` to run all
+selected suites and report failures together. Use `--skip-build` when all
+collector, generator, and CTest binaries have already been built.
+
 ### OTLP integration test
 
 The OTLP traffic generator can be built as the `otel_traffic_gen` CMake

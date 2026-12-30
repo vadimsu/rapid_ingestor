@@ -29,7 +29,8 @@ def main():
         config.write_text(json.dumps({
             "sources": [{"protocol": "otel", "ip": "127.0.0.1", "port": str(port)}],
             "sinks": [{
-                "database_type": "",
+                "database_type": "clickhouse",
+                "database_table": "otel_integration_test",
                 "max_batch_bytes": 65536,
                 "backpressure_pause_bytes": 8388608,
                 "backpressure_resume_bytes": 4194304,
