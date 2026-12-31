@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "_comment": "OTLP logs profile example for the otel_traffic_gen --profile ldap payload. It extracts the OpenLDAP/slapd prefix with parse_regex and the operation fields with parse_key_value.",
+  "sources": {
+    "otlp_in": {
+      "type": "opentelemetry",
+      "grpc": {
+        "address": "127.0.0.1:4317"
+      }
+    }
+  },
+  "transforms": {
+    "parse_ldap_logs": {
+      "type": "remap",
+      "inputs": ["otlp_in.logs"],
+      "source": "header = parse_regex!(.log_body, r'^(?P<timestamp>[A-Z][a-z]{2} +[0-9]{1,2} [0-9:]+) (?P<host>[A-Za-z0-9_.-]+) (?P<process>[A-Za-z0-9_-]+)\\[(?P<pid>[0-9]+)\\]: (?P<message>.*)$')\nfields = parse_key_value!(header.message)\n.timestamp = header.timestamp\n.hostname = header.host\n.process = header.process\n.pid = to_int(header.pid) ?? 0\n.message = header.message\n.conn = to_int(fields.conn) ?? 0\n.op = to_int(fields.op) ?? 0\n.field_count = length(fields)\n.has_tls = contains(.message, \"TLS\")\ndel(.payload)\ndel(.\"service.name\")\ndel(.environment)\ndel(.severity)\ndel(.trace_id)\ndel(.span_id)",
+      "drop_on_error": true,
+      "reroute_dropped": true
+    }
+  },
+  "sinks": {
+    "ldap_logs": {
+      "type": "clickhouse",
+      "inputs": ["parse_ldap_logs"],
+      "table": "otel_ldap_logs",
+      "columns": [
+        { "source": "timestamp", "target_column": "timestamp", "type": "string" },
+        { "source": "hostname", "target_column": "hostname", "type": "string" },
+        { "source": "process", "target_column": "process", "type": "string" },
+        { "source": "pid", "target_column": "pid", "type": "int64" },
+        { "source": "message", "target_column": "message", "type": "string" },
+        { "source": "conn", "target_column": "conn", "type": "int64" },
+        { "source": "op", "target_column": "op", "type": "int64" },
+        { "source": "field_count", "target_column": "field_count", "type": "int64" },
+        { "source": "has_tls", "target_column": "has_tls", "type": "bool" }
+      ]
+    }
+  }
+}

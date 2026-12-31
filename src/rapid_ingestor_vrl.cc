@@ -8,6 +8,7 @@
 #include <cstring>
 #include <deque>
 #include <limits>
+#include <regex>
 
 #include <fmt/format.h>
 
@@ -621,7 +622,11 @@ nlohmann::json parseKeyValueText(std::string_view input,
 		}
 
 		if (lenient) {
-			pos = skipSpaces(input, pos);
+			const size_t delimiter = skipSpaces(input, pos);
+			if (input.substr(delimiter).starts_with(
+				key_value_delimiter)) {
+				pos = delimiter;
+			}
 		}
 		const bool has_value = input.substr(pos).starts_with(
 			key_value_delimiter);
@@ -701,6 +706,232 @@ nlohmann::json parseKeyValueText(std::string_view input,
 	return result;
 }
 
+struct RegexPattern {
+	std::string source;
+	std::vector<std::string> names;
+};
+
+RegexPattern translateNamedRegex(std::string_view source) {
+	RegexPattern result;
+	for (size_t i = 0; i < source.size();) {
+		const char c = source[i++];
+		if (c == '\\') {
+			result.source.push_back(c);
+			if (i < source.size()) {
+				result.source.push_back(source[i++]);
+			}
+			continue;
+		}
+		if (c == '[') {
+			result.source.push_back(c);
+			while (i < source.size()) {
+				const char item = source[i++];
+				result.source.push_back(item);
+				if (item == '\\' && i < source.size()) {
+					result.source.push_back(source[i++]);
+				} else if (item == ']') {
+					break;
+				}
+			}
+			continue;
+		}
+		if (c != '(') {
+			result.source.push_back(c);
+			continue;
+		}
+		if (source.substr(i).starts_with("?P<")) {
+			const size_t name_start = i + 3;
+			const size_t close = source.find('>', name_start);
+			if (close == std::string_view::npos || close == name_start) {
+				throw std::invalid_argument(
+					"parse_regex: unterminated named capture");
+			}
+			result.names.emplace_back(source.substr(
+				name_start, close - name_start));
+			result.source.push_back('(');
+			i = close + 1;
+		} else if (source.substr(i).starts_with("?<") &&
+			i + 2 < source.size() && source[i + 2] != '=' &&
+			source[i + 2] != '!') {
+			const size_t name_start = i + 2;
+			const size_t close = source.find('>', name_start);
+			if (close == std::string_view::npos || close == name_start) {
+				throw std::invalid_argument(
+					"parse_regex: unterminated named capture");
+			}
+			result.names.emplace_back(source.substr(
+				name_start, close - name_start));
+			result.source.push_back('(');
+			i = close + 1;
+		} else if (source.substr(i).starts_with("?:")) {
+			// std::regex has no non-capturing groups. Translating this
+			// construct preserves matching but exposes it as a numeric group.
+			result.names.emplace_back();
+			result.source.push_back('(');
+			i += 2;
+		} else {
+			result.names.emplace_back();
+			result.source.push_back('(');
+		}
+	}
+	return result;
+}
+
+nlohmann::json parseRegexText(std::string_view input,
+	std::string_view pattern, bool numeric_groups) {
+	const auto translated = translateNamedRegex(pattern);
+	std::regex expression(translated.source, std::regex_constants::ECMAScript);
+	std::match_results<std::string_view::const_iterator> matches;
+	if (!std::regex_search(input.begin(), input.end(), matches, expression)) {
+		throw std::invalid_argument(
+			"parse_regex: could not find any pattern matches");
+	}
+	nlohmann::json result = nlohmann::json::object();
+	for (size_t i = 1; i < matches.size(); ++i) {
+		const std::string value = matches[i].matched
+			? std::string(matches[i].first, matches[i].second) : "";
+		if (i - 1 < translated.names.size() &&
+			!translated.names[i - 1].empty()) {
+			result[translated.names[i - 1]] = value;
+		}
+		if (numeric_groups) {
+			result[std::to_string(i)] = matches[i].matched
+				? nlohmann::json(value) : nlohmann::json(nullptr);
+		}
+	}
+	if (numeric_groups) {
+		result["0"] = std::string(matches[0].first, matches[0].second);
+	}
+	return result;
+}
+
+std::string syslogPriorityName(int value, bool severity) {
+	static constexpr std::string_view facilities[] = {
+		"kern", "user", "mail", "daemon", "auth", "syslog", "lpr", "news",
+		"uucp", "cron", "authpriv", "ftp", "ntp", "audit", "alert", "clock",
+		"local0", "local1", "local2", "local3", "local4", "local5",
+		"local6", "local7"};
+	static constexpr std::string_view severities[] = {
+		"emerg", "alert", "crit", "err", "warning", "notice", "info", "debug"};
+	const auto& names = severity ? severities : facilities;
+	const int max = severity
+		? static_cast<int>(std::size(severities))
+		: static_cast<int>(std::size(facilities));
+	return value >= 0 && value < max
+		? std::string(names[value]) : std::to_string(value);
+}
+
+void parseSyslogStructuredData(std::string_view text, nlohmann::json& result,
+	size_t& offset) {
+	while (offset < text.size() && text[offset] == '[') {
+		const size_t close = text.find(']', offset + 1);
+		if (close == std::string_view::npos) {
+			throw std::invalid_argument(
+				"parse_syslog: unterminated structured data");
+		}
+		const std::string_view element = text.substr(
+			offset + 1, close - offset - 1);
+		const size_t split = element.find(' ');
+		const std::string id(element.substr(0, split));
+		nlohmann::json fields = nlohmann::json::object();
+		size_t pos = split == std::string_view::npos
+			? element.size() : split + 1;
+		while (pos < element.size()) {
+			while (pos < element.size() && element[pos] == ' ') {
+				++pos;
+			}
+			const size_t equals = element.find('=', pos);
+			if (equals == std::string_view::npos) {
+				break;
+			}
+			const std::string key(element.substr(pos, equals - pos));
+			pos = equals + 1;
+			if (pos >= element.size() || element[pos] != '"') {
+				throw std::invalid_argument(
+					"parse_syslog: structured data value is not quoted");
+			}
+			++pos;
+			std::string value;
+			while (pos < element.size() && element[pos] != '"') {
+				if (element[pos] == '\\' && pos + 1 < element.size()) {
+					value.push_back(element[++pos]);
+				} else {
+					value.push_back(element[pos]);
+				}
+				++pos;
+			}
+			if (pos >= element.size()) {
+				throw std::invalid_argument(
+					"parse_syslog: unterminated structured data value");
+			}
+			++pos;
+			fields[key] = std::move(value);
+		}
+		result[id] = std::move(fields);
+		offset = close + 1;
+	}
+	while (offset < text.size() && text[offset] == ' ') {
+		++offset;
+	}
+}
+
+nlohmann::json parseSyslogText(std::string_view input) {
+	static const std::regex rfc5424(
+		R"(^<([0-9]+)>([0-9]+) ([^ ]+) ([^ ]+) ([^ ]+) ([^ ]+) ([^ ]+) (.*)$)");
+	static const std::regex rfc3164(
+		R"(^<([0-9]+)>([A-Z][a-z]{2} +[0-9]{1,2} [0-9]{2}:[0-9]{2}:[0-9]{2}) ([^ ]+) ([^: ]+)(?::)? (.*)$)");
+	std::match_results<std::string_view::const_iterator> match;
+	nlohmann::json result = nlohmann::json::object();
+	if (std::regex_match(input.begin(), input.end(), match, rfc5424)) {
+		const int priority = std::stoi(std::string(match[1].first, match[1].second));
+		result["facility"] = syslogPriorityName(priority / 8, false);
+		result["severity"] = syslogPriorityName(priority % 8, true);
+		result["version"] = std::stoi(std::string(match[2].first, match[2].second));
+		result["timestamp"] = std::string(match[3].first, match[3].second);
+		auto putOptional = [&](const char* key, size_t index) {
+			const std::string value(match[index].first, match[index].second);
+			if (value != "-") {
+				result[key] = value;
+			}
+		};
+		putOptional("hostname", 4);
+		putOptional("appname", 5);
+		putOptional("procid", 6);
+		putOptional("msgid", 7);
+		const std::string_view rest(match[8].first, match[8].second);
+		size_t offset = 0;
+		if (rest == "-") {
+			result["message"] = "";
+		} else {
+			parseSyslogStructuredData(rest, result, offset);
+			result["message"] = std::string(rest.substr(offset));
+		}
+		return result;
+	}
+	if (std::regex_match(input.begin(), input.end(), match, rfc3164)) {
+		const int priority = std::stoi(std::string(match[1].first, match[1].second));
+		result["facility"] = syslogPriorityName(priority / 8, false);
+		result["severity"] = syslogPriorityName(priority % 8, true);
+		result["timestamp"] = std::string(match[2].first, match[2].second);
+		result["hostname"] = std::string(match[3].first, match[3].second);
+		const std::string tag(match[4].first, match[4].second);
+		const size_t open = tag.find('[');
+		if (open == std::string::npos) {
+			result["appname"] = tag;
+		} else {
+			result["appname"] = tag.substr(0, open);
+			const size_t close = tag.find(']', open + 1);
+			if (close != std::string::npos) {
+				result["procid"] = tag.substr(open + 1, close - open - 1);
+			}
+		}
+		result["message"] = std::string(match[5].first, match[5].second);
+		return result;
+	}
+	throw std::invalid_argument(
+		"parse_syslog: unable to parse input as valid syslog message");
+}
+
 enum class Op : uint8_t {
 	Literal,     // a: constant
 	Path,        // a: path
@@ -745,6 +976,7 @@ enum class Fn : uint8_t {
 	ParseJson, ParseKeyValue,
 	EncodeJson, MergeFunction, Replace, Split, Join,
 	Keys, Values, Push, Append, Compact, Flatten,
+	ParseRegex, ParseSyslog,
 };
 
 constexpr size_t MAX_FUNCTION_ARGS = 8;
@@ -828,6 +1060,10 @@ constexpr FunctionDef FUNCTIONS[] = {
 			"array", "nullish"}, StaticType::Other},
 	{"flatten", Fn::Flatten, 1, 3,
 		{"value", "separator", "except"}, StaticType::Other},
+	{"parse_regex", Fn::ParseRegex, 2, 3,
+		{"value", "pattern", "numeric_groups"}, StaticType::Other},
+	{"parse_syslog", Fn::ParseSyslog, 1, 1,
+		{"value"}, StaticType::Other},
 };
 
 const FunctionDef* findFunction(std::string_view name) noexcept {
@@ -1223,9 +1459,6 @@ public:
 			} else if (isDigit(c)) {
 				number(token);
 			} else if ((c == 's' || c == 'r' || c == 't') && peek(1) == '\'') {
-				if (c == 'r') {
-					fail("regular expression literals are not supported");
-				}
 				if (c == 't') {
 					fail("timestamp literals are not supported");
 				}
@@ -4394,6 +4627,38 @@ private:
 				return flattenValue(value,
 					node.count > 1 ? arguments[1] : Value(),
 					node.count > 2 ? arguments[2] : Value(), out);
+			case Fn::ParseRegex: {
+				if (value.kind != Kind::Bytes ||
+					arguments[1].kind != Kind::Bytes ||
+					(node.count > 2 &&
+						arguments[2].kind != Kind::Null &&
+						arguments[2].kind != Kind::Boolean)) {
+					return fail("parse_regex: expected string, pattern, and boolean");
+				}
+				const bool numeric_groups = node.count > 2 &&
+					arguments[2].kind == Kind::Boolean &&
+					arguments[2].boolean;
+				try {
+					const auto parsed = parseRegexText(
+						value.bytes, arguments[1].bytes, numeric_groups);
+					return jsonValue(parsed, out);
+				} catch (const std::regex_error& error) {
+					return fail(fmt::format(
+						"parse_regex: invalid pattern: {}", error.what()));
+				} catch (const std::exception& error) {
+					return fail(fmt::format(
+						"parse_regex: {}", error.what()));
+				}
+			}
+			case Fn::ParseSyslog:
+				if (value.kind != Kind::Bytes) {
+					return fail("parse_syslog: expected a string");
+				}
+				try {
+					return jsonValue(parseSyslogText(value.bytes), out);
+				} catch (const std::exception& error) {
+					return fail(error.what());
+				}
 			default:
 				return fail("invalid function");
 		}

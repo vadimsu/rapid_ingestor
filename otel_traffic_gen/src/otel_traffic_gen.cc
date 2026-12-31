@@ -15,6 +15,7 @@
 #include <opentelemetry/proto/resource/v1/resource.pb.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -55,6 +56,17 @@ struct ClientState {
     bool grpc_ok = false;
 };
 
+constexpr std::array<std::string_view, 8> LDAP_LOG_LINES = {
+    "Dec 30 23:10:14 ldap01 slapd[1842]: conn=4092 fd=18 ACCEPT from IP=10.24.18.55:51432 (IP=0.0.0.0:636)",
+    "Dec 30 23:10:14 ldap01 slapd[1842]: conn=4092 fd=18 TLS established tls_ssf=256 ssf=256 tls_proto=TLSv1.3 tls_cipher=TLS_AES_256_GCM_SHA384",
+    "Dec 30 23:10:14 ldap01 slapd[1842]: conn=4092 op=0 BIND dn=\"cn=svc-webapp,ou=Services,dc=example,dc=com\" method=128",
+    "Dec 30 23:10:14 ldap01 slapd[1842]: conn=4092 op=0 RESULT tag=97 err=0 qtime=0.000018 etime=0.001420 text=",
+    "Dec 30 23:10:14 ldap01 slapd[1842]: conn=4092 op=1 SRCH base=\"ou=People,dc=example,dc=com\" scope=2 deref=0 filter=\"(&(objectClass=inetOrgPerson)(uid=jdoe))\"",
+    "Dec 30 23:10:14 ldap01 slapd[1842]: conn=4092 op=1 SRCH attr=cn mail memberOf",
+    "Dec 30 23:10:14 ldap01 slapd[1842]: conn=4092 op=1 SEARCH RESULT tag=101 err=0 qtime=0.000012 etime=0.002890 nentries=1 text=",
+    "Dec 30 23:10:14 ldap01 slapd[1842]: conn=4092 op=2 UNBIND",
+};
+
 Signal parse_signal(const seastar::sstring& signal) {
     if (signal == "traces") return Signal::Traces;
     if (signal == "metrics") return Signal::Metrics;
@@ -93,7 +105,8 @@ void add_resource_attributes(
     environment->mutable_value()->set_string_value("test");
 }
 
-std::string make_request_payload(Signal signal, std::string severity) {
+std::string make_request_payload(Signal signal, std::string severity,
+    std::string profile) {
     std::string payload;
     switch (signal) {
         case Signal::Traces: {
@@ -139,35 +152,47 @@ std::string make_request_payload(Signal signal, std::string severity) {
             auto* resource_logs = request.add_resource_logs();
             add_resource_attributes(resource_logs->mutable_resource());
             auto* scope_logs = resource_logs->add_scope_logs();
-            auto* log = scope_logs->add_log_records();
-            log->set_time_unix_nano(1);
-            log->mutable_body()->set_string_value("rapid-ingestor OTLP traffic generator");
-            log->set_severity_text(severity);
+            auto add_log = [&](std::string_view message) {
+                auto* log = scope_logs->add_log_records();
+                log->set_time_unix_nano(1);
+                log->mutable_body()->set_string_value(
+                    std::string(message));
+                log->set_severity_text(severity);
 
-	    if (severity == "TRACE"){
-		log->set_severity_number(
-		        opentelemetry::proto::logs::v1::SEVERITY_NUMBER_TRACE);
-	    }else if (severity == "DEBUG"){
-		log->set_severity_number(
-		        opentelemetry::proto::logs::v1::SEVERITY_NUMBER_DEBUG);
-	    }else if (severity == "INFO"){
-		log->set_severity_number(
-		        opentelemetry::proto::logs::v1::SEVERITY_NUMBER_INFO);
-	    }else if(severity == "WARN"){
-		log->set_severity_number(
-		        opentelemetry::proto::logs::v1::SEVERITY_NUMBER_WARN);
-	    }else if (severity == "ERROR"){
-		log->set_severity_number(
-		        opentelemetry::proto::logs::v1::SEVERITY_NUMBER_ERROR);
-	    }else if (severity == "FATAL"){
-		log->set_severity_number(
-		        opentelemetry::proto::logs::v1::SEVERITY_NUMBER_FATAL);
-	    }else{
-		log->set_severity_number(
-		        opentelemetry::proto::logs::v1::SEVERITY_NUMBER_INFO);
-	    }
-            log->set_trace_id(std::string(16, '\x03'));
-            log->set_span_id(std::string(8, '\x04'));
+	        if (severity == "TRACE"){
+		    log->set_severity_number(
+		            opentelemetry::proto::logs::v1::SEVERITY_NUMBER_TRACE);
+	        }else if (severity == "DEBUG"){
+		    log->set_severity_number(
+		            opentelemetry::proto::logs::v1::SEVERITY_NUMBER_DEBUG);
+	        }else if (severity == "INFO"){
+		    log->set_severity_number(
+		            opentelemetry::proto::logs::v1::SEVERITY_NUMBER_INFO);
+	        }else if(severity == "WARN"){
+		    log->set_severity_number(
+		            opentelemetry::proto::logs::v1::SEVERITY_NUMBER_WARN);
+	        }else if (severity == "ERROR"){
+		    log->set_severity_number(
+		            opentelemetry::proto::logs::v1::SEVERITY_NUMBER_ERROR);
+	        }else if (severity == "FATAL"){
+		    log->set_severity_number(
+		            opentelemetry::proto::logs::v1::SEVERITY_NUMBER_FATAL);
+	        }else{
+		    log->set_severity_number(
+		            opentelemetry::proto::logs::v1::SEVERITY_NUMBER_INFO);
+	        }
+                if (profile != "ldap") {
+                    log->set_trace_id(std::string(16, '\x03'));
+                    log->set_span_id(std::string(8, '\x04'));
+                }
+            };
+            if (profile == "ldap") {
+                for (const auto message : LDAP_LOG_LINES) {
+                    add_log(message);
+                }
+            } else {
+                add_log("rapid-ingestor OTLP traffic generator");
+            }
             if (!request.SerializeToString(&payload)) {
                 throw std::runtime_error("failed to serialize logs payload");
             }
@@ -241,7 +266,8 @@ public:
     Stats get_stats() const { return _stats; }
 
     seastar::future<> run(
-        seastar::socket_address target, Signal signal, std::string severity, unsigned connections,
+        seastar::socket_address target, Signal signal, std::string severity,
+        std::string profile, unsigned connections,
         uint64_t batches, uint32_t rate,
         seastar::shared_ptr<seastar::tls::certificate_credentials> tls_credentials,
         seastar::sstring tls_server_name) {
@@ -249,7 +275,8 @@ public:
         futures.reserve(connections);
         for (unsigned i = 0; i < connections; ++i) {
             futures.push_back(run_connection(
-                target, signal, severity, batches, rate, tls_credentials, tls_server_name));
+                target, signal, severity, profile, batches, rate,
+                tls_credentials, tls_server_name));
         }
         co_await seastar::when_all_succeed(std::move(futures));
     }
@@ -257,6 +284,7 @@ public:
 private:
     seastar::future<> run_connection(
         seastar::socket_address target, Signal signal, std::string severity,
+        std::string profile,
         uint64_t batches, uint32_t rate,
         seastar::shared_ptr<seastar::tls::certificate_credentials> tls_credentials,
         const seastar::sstring& tls_server_name) {
@@ -287,7 +315,8 @@ private:
             {NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS, 128}};
         nghttp2_submit_settings(session, NGHTTP2_FLAG_NONE, settings, 1);
 
-        auto payload = Payload{make_request_payload(signal, severity)};
+        auto payload = Payload{make_request_payload(
+            signal, severity, std::move(profile))};
         auto path = path_for(signal);
         auto headers = std::vector<nghttp2_nv>{
             make_header(":method", "POST"),
@@ -382,6 +411,8 @@ int main(int argc, char** argv) {
             "OTLP signal: traces, metrics, or logs")
 	("severity", bpo::value<seastar::sstring>()->default_value("OK"),
             "OTLP signal: traces/logs severity")
+        ("profile", bpo::value<seastar::sstring>()->default_value({}),
+            "payload profile for logs: ldap")
         ("connections", bpo::value<unsigned>()->default_value(1), "connections per core")
         ("batches", bpo::value<uint64_t>()->default_value(0), "batches per connection, 0 = unlimited")
         ("rate", bpo::value<uint32_t>()->default_value(0), "batches/sec/connection, 0 = unlimited")
@@ -408,6 +439,11 @@ int main(int argc, char** argv) {
             config["unix-path"].as<seastar::sstring>());
         auto signal = parse_signal(config["signal"].as<seastar::sstring>());
 	auto severity = config["severity"].as<seastar::sstring>();
+        auto profile = config["profile"].as<seastar::sstring>();
+        if (!profile.empty() && (signal != Signal::Logs || profile != "ldap")) {
+            throw std::invalid_argument(
+                "--profile currently supports only --signal logs --profile ldap");
+        }
         auto connections = config["connections"].as<unsigned>();
         auto batches = config["batches"].as<uint64_t>();
         auto rate = config["rate"].as<uint32_t>();
@@ -455,10 +491,10 @@ int main(int argc, char** argv) {
         });
         stats_timer.arm_periodic(std::chrono::seconds(1));
         co_await workers->invoke_on_all(
-            [target, signal, severity, connections, batches, rate,
+            [target, signal, severity, profile, connections, batches, rate,
              tls_credentials, tls_server_name](Worker& worker) {
-                return worker.run(target, signal, severity, connections, batches, rate,
-                    tls_credentials, tls_server_name);
+                return worker.run(target, signal, severity, profile, connections,
+                    batches, rate, tls_credentials, tls_server_name);
             });
         stats_timer.cancel();
         auto final_stats = co_await workers->map_reduce(

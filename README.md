@@ -163,10 +163,12 @@ active while backpressure and ClickHouse delivery are exercised.
 ### Transforms end-to-end test
 
 The deterministic transforms test requires a running ClickHouse server,
-`clickhouse-client`, the collector, and the OTLP traffic generator. It drops
-uniquely named ClickHouse tables before the run, verifies that the collector
-creates all configured sink tables, sends finite trace/log/metric phases, and
-checks exact row counts before dropping the tables again:
+`clickhouse-client`, Fluent Bit, the collector, and both traffic generators.
+It drops uniquely named ClickHouse tables before the run, verifies that the
+collector creates all configured sink tables, sends finite trace/log/metric
+phases, runs Fluent Bit's file-tail Forward output in parallel with the LDAP
+OTLP profile, and checks exact independent row counts before dropping the
+tables again:
 
 ```sh
 cmake --build build --target rapid_ingestor
@@ -175,8 +177,9 @@ python3 tests/transforms_system_test.py
 ```
 
 Use `--batches N` to change the number of records sent in each phase,
-`--verbose` to print generator output, or `--keep-tables` to retain the
-uniquely named tables for inspection. The test fixture is
+`--fluent-bit PATH` to select the Fluent Bit executable, `--verbose` to print
+generator output, or `--keep-tables` to retain the uniquely named tables for
+inspection. The test fixture is
 [config/examples/11-transforms-test.json](config/examples/11-transforms-test.json);
 the production-style example remains
 [config/examples/11-transforms.json](config/examples/11-transforms.json).
