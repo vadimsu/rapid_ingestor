@@ -25,6 +25,7 @@ DEFAULT_GENERATOR = (
     else ROOT / "build/bin/otel_traffic_gen"
 )
 DEFAULT_FORWARD_GENERATOR = ROOT / "forward_traffic_gen/bin/forward_traffic_gen"
+DEFAULT_FLUENT_BIT = Path(shutil.which("fluent-bit") or "/snap/bin/fluent-bit")
 SEASTAR_OPTIONS = [
     "--smp", "1",
     "--memory", "256M",
@@ -40,6 +41,18 @@ SINK_NAMES = (
     "feature_metrics",
     "forward_ok",
     "forward_error",
+    "ldap_logs",
+    "fluentbit_ldap",
+)
+LDAP_LOG_LINES = (
+    "Dec 30 23:10:14 ldap01 slapd[1842]: conn=4092 fd=18 ACCEPT from IP=10.24.18.55:51432 (IP=0.0.0.0:636)",
+    "Dec 30 23:10:14 ldap01 slapd[1842]: conn=4092 fd=18 TLS established tls_ssf=256 ssf=256 tls_proto=TLSv1.3 tls_cipher=TLS_AES_256_GCM_SHA384",
+    "Dec 30 23:10:14 ldap01 slapd[1842]: conn=4092 op=0 BIND dn=\"cn=svc-webapp,ou=Services,dc=example,dc=com\" method=128",
+    "Dec 30 23:10:14 ldap01 slapd[1842]: conn=4092 op=0 RESULT tag=97 err=0 qtime=0.000018 etime=0.001420 text=",
+    "Dec 30 23:10:14 ldap01 slapd[1842]: conn=4092 op=1 SRCH base=\"ou=People,dc=example,dc=com\" scope=2 deref=0 filter=\"(&(objectClass=inetOrgPerson)(uid=jdoe))\"",
+    "Dec 30 23:10:14 ldap01 slapd[1842]: conn=4092 op=1 SRCH attr=cn mail memberOf",
+    "Dec 30 23:10:14 ldap01 slapd[1842]: conn=4092 op=1 SEARCH RESULT tag=101 err=0 qtime=0.000012 etime=0.002890 nentries=1 text=",
+    "Dec 30 23:10:14 ldap01 slapd[1842]: conn=4092 op=2 UNBIND",
 )
 
 
@@ -317,6 +330,7 @@ def write_runtime_config(
     *,
     listener_port: int,
     forward_listener_port: int,
+    fluentbit_listener_port: int,
     table_prefix: str,
     clickhouse_host: str,
     clickhouse_port: int,
@@ -327,10 +341,10 @@ def write_runtime_config(
     config = json.loads(template_path.read_text())
     sources = config.get("sources")
     if not isinstance(sources, dict) or set(sources) != {
-        "otlp_in", "forward_in",
+        "otlp_in", "forward_in", "fluentbit_in",
     }:
         raise ValueError(
-            "transforms test configuration must have 'otlp_in' and 'forward_in' sources"
+            "transforms test configuration must have OTLP, Forward, and Fluent Bit sources"
         )
     try:
         sources["otlp_in"]["grpc"]["address"] = f"127.0.0.1:{listener_port}"
@@ -342,6 +356,12 @@ def write_runtime_config(
         )
     except (KeyError, TypeError):
         raise ValueError("forward_in must define tcp.address") from None
+    try:
+        sources["fluentbit_in"]["tcp"]["address"] = (
+            f"127.0.0.1:{fluentbit_listener_port}"
+        )
+    except (KeyError, TypeError):
+        raise ValueError("fluentbit_in must define tcp.address") from None
 
     sinks = config.get("sinks")
     if not isinstance(sinks, dict) or set(sinks) != set(SINK_NAMES):
@@ -379,6 +399,7 @@ def run_generator(
     batches: int,
     timeout: int,
     verbose: bool,
+    profile: str | None = None,
 ) -> None:
     command = [
         str(generator),
@@ -390,6 +411,8 @@ def run_generator(
     ]
     if severity is not None:
         command.extend(["--severity", severity])
+    if profile is not None:
+        command.extend(["--profile", profile])
     command.extend(SEASTAR_OPTIONS)
     try:
         output = command_output(command, timeout=timeout, verbose=verbose)
@@ -447,6 +470,113 @@ def run_forward_generator(
             f"expected messages={expected_messages}, batches={batches}; "
             f"actual messages={messages}, batches={sent_batches}\n{output}"
         )
+
+
+def write_fluent_bit_config(
+    path: Path,
+    input_path: Path,
+    *,
+    port: int,
+    state_path: Path,
+) -> None:
+    path.write_text(
+        "[SERVICE]\n"
+        "    Flush        0.05\n"
+        "    Log_Level    error\n"
+        "\n"
+        "[INPUT]\n"
+        "    Name         tail\n"
+        f"    path         {input_path}\n"
+        "    tag          ldap.file\n"
+        "    refresh_interval 1\n"
+        f"    db           {state_path}\n"
+        "\n"
+        "[OUTPUT]\n"
+        "    Name         forward\n"
+        "    Match        *\n"
+        "    Host         127.0.0.1\n"
+        f"    Port         {port}\n"
+        "    Require_ack_response False\n"
+    )
+
+
+def run_fluent_bit_parallel_with_otel(
+    fluent_bit: Path,
+    otel_generator: Path,
+    *,
+    otel_port: int,
+    fluentbit_port: int,
+    batches: int,
+    timeout: int,
+    directory: Path,
+    verbose: bool,
+) -> None:
+    input_path = directory / "ldap.log"
+    input_path.write_text("")
+    config_path = directory / "fluent-bit.conf"
+    write_fluent_bit_config(
+        config_path,
+        input_path,
+        port=fluentbit_port,
+        state_path=directory / "fluent-bit.db",
+    )
+    fluent_log = directory / "fluent-bit.log"
+    fluent = subprocess.Popen(
+        [str(fluent_bit), "-c", str(config_path)],
+        stdout=fluent_log.open("w"),
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    otel_command = [
+        str(otel_generator),
+        "--host", "127.0.0.1",
+        "--port", str(otel_port),
+        "--signal", "logs",
+        "--severity", "DEBUG",
+        "--profile", "ldap",
+        "--connections", "1",
+        "--batches", str(batches),
+        *SEASTAR_OPTIONS,
+    ]
+    try:
+        time.sleep(1)
+        input_path.write_text("\n".join(LDAP_LOG_LINES) + "\n")
+        if verbose:
+            print("+", " ".join(otel_command), flush=True)
+        otel = subprocess.Popen(
+            otel_command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        output, _ = otel.communicate(timeout=timeout)
+        if otel.returncode != 0:
+            raise RuntimeError(
+                f"OTLP LDAP generator failed with exit code {otel.returncode}\n"
+                f"{output}"
+            )
+        matches = re.findall(r"final: batches=(\d+)", output)
+        if not matches or int(matches[-1]) != batches:
+            raise RuntimeError(
+                f"OTLP LDAP generator did not send {batches} batches\n{output}"
+            )
+        time.sleep(2)
+        if fluent.poll() is None:
+            fluent.terminate()
+            fluent.wait(timeout=10)
+        if fluent.returncode not in (0, None, -15):
+            raise RuntimeError(
+                f"Fluent Bit exited with code {fluent.returncode}\n"
+                f"{fluent_log.read_text(errors='replace')}"
+            )
+    finally:
+        if fluent.poll() is None:
+            fluent.terminate()
+            try:
+                fluent.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                fluent.kill()
+                fluent.wait()
 
 
 def wait_for_expected_counts(
@@ -511,6 +641,10 @@ def main() -> None:
         "--forward-generator", type=Path, default=DEFAULT_FORWARD_GENERATOR,
     )
     parser.add_argument(
+        "--fluent-bit", type=Path, default=DEFAULT_FLUENT_BIT,
+        help="Fluent Bit executable used for the parallel file-input case",
+    )
+    parser.add_argument(
         "--batches",
         type=int,
         default=10,
@@ -527,6 +661,12 @@ def main() -> None:
         type=int,
         default=0,
         help="Forward listener port; 0 chooses a free local port",
+    )
+    parser.add_argument(
+        "--fluent-bit-port",
+        type=int,
+        default=0,
+        help="Fluent Bit Forward listener port; 0 chooses a free local port",
     )
     parser.add_argument(
         "--timeout",
@@ -557,6 +697,8 @@ def main() -> None:
         parser.error("--port must be between 0 and 65535")
     if args.forward_port < 0 or args.forward_port > 65535:
         parser.error("--forward-port must be between 0 and 65535")
+    if args.fluent_bit_port < 0 or args.fluent_bit_port > 65535:
+        parser.error("--fluent-bit-port must be between 0 and 65535")
     if args.timeout <= 0:
         parser.error("--timeout must be greater than zero")
     for executable in (
@@ -564,6 +706,8 @@ def main() -> None:
     ):
         if not executable.exists():
             raise SystemExit(f"missing path: {executable}")
+    if not args.fluent_bit.exists() and shutil.which(str(args.fluent_bit)) is None:
+        raise SystemExit(f"missing executable: {args.fluent_bit}")
     if not shutil.which("clickhouse-client"):
         raise SystemExit("missing executable: clickhouse-client")
 
@@ -574,13 +718,22 @@ def main() -> None:
     clickhouse_password = os.environ.get("CLICKHOUSE_PASSWORD", "default")
     listener_port = args.port or free_port()
     forward_listener_port = args.forward_port or free_port()
-    if listener_port == forward_listener_port:
-        raise SystemExit("OTLP and Forward listener ports must be different")
+    fluentbit_listener_port = args.fluent_bit_port or free_port()
+    if len({
+        listener_port, forward_listener_port, fluentbit_listener_port,
+    }) != 3:
+        raise SystemExit(
+            "OTLP, Forward, and Fluent Bit listener ports must be different"
+        )
     table_prefix = (
         f"rapid_ingestor_transforms_{os.getpid()}_{uuid.uuid4().hex[:8]}"
     )
 
-    with tempfile.TemporaryDirectory(prefix="rapid-ingestor-transforms-") as raw:
+    # The packaged Fluent Bit snap cannot read configuration files under
+    # /tmp, so keep this run directory under the repository home path.
+    with tempfile.TemporaryDirectory(
+        prefix=".rapid-ingestor-transforms-", dir=ROOT,
+    ) as raw:
         directory = Path(raw)
         runtime_config = directory / "config.json"
         _, tables = write_runtime_config(
@@ -588,6 +741,7 @@ def main() -> None:
             runtime_config,
             listener_port=listener_port,
             forward_listener_port=forward_listener_port,
+            fluentbit_listener_port=fluentbit_listener_port,
             table_prefix=table_prefix,
             clickhouse_host=clickhouse_host,
             clickhouse_port=clickhouse_port,
@@ -626,6 +780,9 @@ def main() -> None:
                 wait_for_port(listener_port, collector, log_path, args.timeout)
                 wait_for_port(
                     forward_listener_port, collector, log_path, args.timeout,
+                )
+                wait_for_port(
+                    fluentbit_listener_port, collector, log_path, args.timeout,
                 )
                 wait_for_tables(
                     clickhouse_database,
@@ -666,6 +823,21 @@ def main() -> None:
                         timeout=args.timeout,
                         verbose=args.verbose,
                     )
+                print(
+                    f"sending {args.batches} LDAP-profile OTLP batches in "
+                    "parallel with Fluent Bit file forwarding",
+                    flush=True,
+                )
+                run_fluent_bit_parallel_with_otel(
+                    args.fluent_bit,
+                    args.generator,
+                    otel_port=listener_port,
+                    fluentbit_port=fluentbit_listener_port,
+                    batches=args.batches,
+                    timeout=args.timeout,
+                    directory=directory,
+                    verbose=args.verbose,
+                )
                 forward_entries_per_batch = 2
                 print(
                     f"sending {args.batches} Forward batches "
@@ -685,9 +857,10 @@ def main() -> None:
                     "limit_routine_logs"
                 ]
                 routine_limit = int(throttle["threshold"])
+                routine_input_records = 2 * args.batches + 8 * args.batches
                 expected = {
                     "error_logs": 2 * args.batches,
-                    "routine_logs": min(routine_limit, 2 * args.batches),
+                    "routine_logs": min(routine_limit, routine_input_records),
                     "rejected_logs": 0,
                     # ERROR traces are excluded from sampling and OK traces
                     # hash to a non-selected bucket at rate 10.
@@ -701,6 +874,8 @@ def main() -> None:
                     # entries, so each route receives one row per batch.
                     "forward_ok": args.batches,
                     "forward_error": args.batches,
+                    "ldap_logs": 8 * args.batches,
+                    "fluentbit_ldap": 8,
                 }
                 print(f"expected rows: {expected}", flush=True)
                 counts = wait_for_expected_counts(

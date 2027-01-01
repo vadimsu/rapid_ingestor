@@ -289,7 +289,7 @@ compiled once per shard when the pipeline starts, and compile errors are
 reported by `validate-config` with the component path and source position:
 
 ```text
-configuration invalid: transforms.shape: source: VRL error at line 2, column 9: function 'parse_regex' is not supported
+configuration invalid: transforms.shape: source: VRL error at line 2, column 9: function 'parse_grok' is not supported
 ```
 
 Transforms run synchronously on the shard that received the record and do not
@@ -552,6 +552,8 @@ mixing them.
 | JSON/object functions | `encode_json(v)`, `merge(to, from, deep)`, `keys(v)`, `values(v)`, `compact(v, ...)`, `flatten(v, ...)` | JSON encoding and collection results are rebuilt in the transform arena. `merge` supports shallow and deep object merging. |
 | Array functions | `push(v, item)`, `append(v, items)` | Return rebuilt arrays; input arrays are not modified in place. |
 | String functions | `replace(v, pattern, with, count)`, `split(v, pattern, limit)`, `join(v, separator)` | Literal string patterns only; regex patterns are not implemented. `split` and `join` operate on parsed arrays/strings. |
+| Regex parsing | `parse_regex(v, pattern, numeric_groups)` | Uses the standard-library regex engine. Named captures are supported through `(?P<name>...)`/`(?<name>...)`; all returned values are strings. |
+| Syslog parsing | `parse_syslog(v)` | Supports common RFC 5424 and RFC 3164/HAProxy-shaped messages. Timestamps and process IDs are returned as strings; structured data is returned as nested maps. |
 
 The `!` suffix is accepted for Vector-compatible source syntax, for example
 `to_int!(.n)` or `parse_json!(.payload)`. This implementation does not encode
@@ -591,6 +593,11 @@ These are important differences from full Vector VRL:
   literals, collection functions, and object merges use the transform arena;
   `parse_json` and nested mutations use a JSON decoder while constructing
   their results.
+- **Regex/syslog scope:** `parse_regex` compiles a pattern at runtime for
+  each call, supports literal string/raw-string patterns rather than a
+  separate regex value type, and does not support lookaround or regex-specific
+  Vector functions. `parse_syslog` keeps timestamps as strings and does not
+  resolve local timezone/year metadata.
 - **Option validation:** Built-in `remap`, `sample`, and `throttle` transforms
   reject unknown options rather than silently ignoring them. `remap` does not
   support Vector's `file` or `timezone` options.
@@ -608,8 +615,8 @@ function table above is exhaustive.
 | Vector feature family | Examples not supported here |
 |---|---|
 | Array/object construction and manipulation | `pop`, `range`, `zip`, `set`, `unflatten`, `unique`, `sort`, `map_keys`, `map_values` |
-| String manipulation | Formatting helpers, regular expressions |
-| Parsing and codecs | `parse_regex`, `parse_grok`, `parse_csv`, `parse_syslog`, `parse_url`, `parse_xml`, `parse_duration`, `parse_size`, `parse_timestamp`, `parse_nginx_log`, `parse_apache_log`, and other parsers not listed above |
+| String manipulation | Formatting helpers, regex-based replace/split/match functions beyond `parse_regex` |
+| Parsing and codecs | `parse_grok`, `parse_csv`, `parse_url`, `parse_xml`, `parse_duration`, `parse_size`, `parse_timestamp`, `parse_nginx_log`, `parse_apache_log`, and other parsers not listed above |
 | Time and numeric libraries | Timestamp construction/formatting, `now`, date arithmetic, advanced math and statistics functions |
 | Encoding, hashing, and cryptography | Base16/base64 codecs, URL codecs, hashes, encryption, compression, and related codec functions |
 | Iteration and closures | `for_each`, `map`, `filter`, user-defined functions, closures, unbounded loops, and recursive functions |

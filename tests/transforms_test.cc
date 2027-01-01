@@ -245,6 +245,75 @@ void test_parsing_functions() {
 	}
 	{
 		Record record;
+		record.text("regex_message", "ERROR 42");
+		Vrl::Arena arena;
+		auto frame = record.frame;
+		CHECK(remap(
+			".parsed = parse_regex!(.regex_message, "
+			R"(r'^(?P<level>[A-Z]+) (?P<code>[0-9]+)$'))",
+			frame, arena) == Vrl::Outcome::Ok);
+		auto* parsed = field(frame, "parsed");
+		CHECK(parsed && parsed->type == MsgPackType::Map);
+		if (parsed && parsed->type == MsgPackType::Map) {
+			auto object = parse_msgpack_map_zero_copy(parsed->val);
+			CHECK(is_text(object, "level", "ERROR"));
+			CHECK(is_text(object, "code", "42"));
+		}
+	}
+	{
+		Record record;
+		record.text("syslog",
+			R"(<13>1 2020-03-13T20:45:38.119Z host app 2426 ID931 [meta x="y"] hello)");
+		Vrl::Arena arena;
+		auto frame = record.frame;
+		CHECK(remap(".parsed = parse_syslog!(.syslog)",
+			frame, arena) == Vrl::Outcome::Ok);
+		auto* parsed = field(frame, "parsed");
+		CHECK(parsed && parsed->type == MsgPackType::Map);
+		if (parsed && parsed->type == MsgPackType::Map) {
+			auto object = parse_msgpack_map_zero_copy(parsed->val);
+			CHECK(is_text(object, "facility", "user"));
+			CHECK(is_text(object, "severity", "notice"));
+			CHECK(is_text(object, "appname", "app"));
+			CHECK(is_text(object, "message", "hello"));
+			MsgPackElement meta;
+			CHECK(MsgPackWalker::findMapValue(
+				parsed->val, "meta", meta));
+			CHECK(meta.type == MsgPackType::Map);
+			if (meta.type == MsgPackType::Map) {
+				MsgPackElement x;
+				CHECK(MsgPackWalker::findMapValue(meta.val, "x", x));
+				CHECK(x.type == MsgPackType::String && x.val == "y");
+			}
+		}
+	}
+	{
+		const std::vector<std::string> ldap_lines = {
+			"Dec 30 23:10:14 ldap01 slapd[1842]: conn=4092 fd=18 ACCEPT from IP=10.24.18.55:51432 (IP=0.0.0.0:636)",
+			"Dec 30 23:10:14 ldap01 slapd[1842]: conn=4092 fd=18 TLS established tls_ssf=256 ssf=256 tls_proto=TLSv1.3 tls_cipher=TLS_AES_256_GCM_SHA384",
+			"Dec 30 23:10:14 ldap01 slapd[1842]: conn=4092 op=0 BIND dn=\"cn=svc-webapp,ou=Services,dc=example,dc=com\" method=128",
+			"Dec 30 23:10:14 ldap01 slapd[1842]: conn=4092 op=0 RESULT tag=97 err=0 qtime=0.000018 etime=0.001420 text=",
+			"Dec 30 23:10:14 ldap01 slapd[1842]: conn=4092 op=1 SRCH base=\"ou=People,dc=example,dc=com\" scope=2 deref=0 filter=\"(&(objectClass=inetOrgPerson)(uid=jdoe))\"",
+			"Dec 30 23:10:14 ldap01 slapd[1842]: conn=4092 op=1 SRCH attr=cn mail memberOf",
+			"Dec 30 23:10:14 ldap01 slapd[1842]: conn=4092 op=1 SEARCH RESULT tag=101 err=0 qtime=0.000012 etime=0.002890 nentries=1 text=",
+			"Dec 30 23:10:14 ldap01 slapd[1842]: conn=4092 op=2 UNBIND",
+		};
+		const auto program = Vrl::Program::compile(
+			"header = parse_regex!(.line, "
+			R"(r'^(?P<timestamp>[A-Z][a-z]{2} +[0-9]{1,2} [0-9:]+) (?P<host>[A-Za-z0-9_.-]+) (?P<process>[A-Za-z0-9_-]+)\[(?P<pid>[0-9]+)\]: (?P<message>.*)$'))"
+			"\nfields = parse_key_value!(header.message)\n"
+			".parsed = fields");
+		for (const auto& line : ldap_lines) {
+			Record record;
+			record.text("line", line);
+			auto frame = record.frame;
+			Vrl::Arena arena;
+			const auto result = program.run(frame, arena);
+			CHECK(result == Vrl::Outcome::Ok);
+		}
+	}
+	{
+		Record record;
 		record.text("json_value", R"([1, "two", false])");
 		Vrl::Arena arena;
 		auto frame = record.frame;
